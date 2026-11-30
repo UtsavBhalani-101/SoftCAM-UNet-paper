@@ -202,14 +202,18 @@ def train_one_epoch(epoch, model, loader, optimizer, loss_fn, cfg, device,
                 # CE on the final logits plus deep supervision on all four
                 # decoder scales with halving weights, plus weighted
                 # cross-scale MSE consistency over the evidence maps.
+                # NOTE: the consistency (MSE) term is currently DISABLED
+                # (commented out below) to test both pooling choices without
+                # it; deep supervision is kept. Re-enable the marked line to
+                # restore the full paper objective.
                 output, mse_list, l_list = model(input, eval_mode=False)
                 ce_loss = loss_fn(output, target)
                 softcam_aux_loss = None
                 ds_weights = (0.5, 0.25, 0.125, 0.0625)
                 mse_weights = (0.5, 0.25, 0.125)
                 loss = ce_loss \
-                    + sum(w * loss_fn(l, target) for w, l in zip(ds_weights, l_list)) \
-                    + sum(w * m for w, m in zip(mse_weights, mse_list))
+                    + sum(w * loss_fn(l, target) for w, l in zip(ds_weights, l_list))
+                    # + sum(w * m for w, m in zip(mse_weights, mse_list))
                 mse_losses = torch.stack([w * m for w, m in zip(mse_weights, mse_list)]).sum()
                 ds_losses = torch.stack([w * loss_fn(l, target) for w, l in zip(ds_weights, l_list)]).sum()
             
@@ -893,7 +897,7 @@ def main():
     print(f"Batch Size: {cfg.batch_size}/GPU (effective: {cfg.batch_size * cfg.grad_accum_steps * cfg.world_size} with grad_accum={cfg.grad_accum_steps}, world={cfg.world_size})")
     print(f"Workers: {cfg.num_workers} (persistent: {cfg.persistent_workers})")
     print(f"Loss: CrossEntropy (label_smoothing={cfg.label_smoothing}) + deep supervision "
-          f"0.5/0.25/0.125/0.0625 + MSE 0.5/0.25/0.125 (paper stage-2 objective)")
+          f"0.5/0.25/0.125/0.0625 | consistency MSE: DISABLED (commented out; `mse=` still reported)")
     print(f"Pooling: {cfg.pooling}")
     print(f"Rolling checkpoint.pt: {'saved' if cfg.save_checkpoints else 'DISABLED (--no-checkpoint; wandb + best_model.pth only)'}")
     
