@@ -44,6 +44,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--img-size", type=int, default=512)
     parser.add_argument("--pooling", default="lse", choices=["lse", "avg"], type=str,
                         help="Spatial pooling of the evidence maps forwarded to the trainer")
+    parser.add_argument("--consistency", default="off", choices=["on", "off"], type=str,
+                        help="Cross-scale MSE consistency term (paper Eq. 7); deep supervision is always on")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", default="/kaggle/working/segrdnet_baseline")
     parser.add_argument("--no-multi-gpu", action="store_true",
@@ -149,6 +151,7 @@ def main() -> int:
         "--workers", str(args.workers),
         "--img-size", str(args.img_size),
         "--pooling", str(args.pooling),
+        "--consistency", str(args.consistency),
         "--seed", str(args.seed),
         "--batch-size", str(args.batch_size),
         "--output", str(Path(args.output) / "segrdnet"),
@@ -175,6 +178,7 @@ def main() -> int:
     print("Baseline settings:")
     print("  Model: SegRDNet (UNet) baseline, SoftCAM Decoder 0 head disabled")
     print(f"  Pooling: {args.pooling}")
+    print(f"  Consistency MSE (Eq. 7): {args.consistency}")
     print("  Epochs:", args.epochs)
     print("  Seed:", args.seed)
     print(f"  Target effective batch size: {args.batch_size}")
@@ -200,6 +204,7 @@ def main() -> int:
         summary.write("# SegRDNet (UNet) APTOS baseline\n\n")
         summary.write(f"- Seed: {args.seed}\n- Epochs: {args.epochs}\n")
         summary.write(f"- Pooling: {args.pooling}\n")
+        summary.write(f"- Consistency MSE (Eq. 7): {args.consistency}\n")
         summary.write(f"- Rolling checkpoint.pt: disabled (wandb + best_model.pth only)\n")
         summary.write(f"- Network: SegRDNet (RDNet Tiny backbone)\n")
         summary.write(f"- Target effective batch size: {args.batch_size}\n")

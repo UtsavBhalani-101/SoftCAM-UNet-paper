@@ -201,11 +201,8 @@ def train_one_epoch(epoch, model, loader, optimizer, loss_fn, cfg, device,
                 # Paper stage-2 objective (train_scripts/train_stage_2.py):
                 # CE on the final logits plus deep supervision on all four
                 # decoder scales with halving weights, plus weighted
-                # cross-scale MSE consistency over the evidence maps.
-                # NOTE: the consistency (MSE) term is currently DISABLED
-                # (commented out below) to test both pooling choices without
-                # it; deep supervision is kept. Re-enable the marked line to
-                # restore the full paper objective.
+                # cross-scale MSE consistency over the evidence maps when
+                # --consistency on.
                 output, mse_list, l_list = model(input, eval_mode=False)
                 ce_loss = loss_fn(output, target)
                 softcam_aux_loss = None
@@ -213,7 +210,8 @@ def train_one_epoch(epoch, model, loader, optimizer, loss_fn, cfg, device,
                 mse_weights = (0.5, 0.25, 0.125)
                 loss = ce_loss \
                     + sum(w * loss_fn(l, target) for w, l in zip(ds_weights, l_list))
-                    # + sum(w * m for w, m in zip(mse_weights, mse_list))
+                if getattr(cfg, 'consistency', 'off') == 'on':
+                    loss = loss + sum(w * m for w, m in zip(mse_weights, mse_list))
                 mse_losses = torch.stack([w * m for w, m in zip(mse_weights, mse_list)]).sum()
                 ds_losses = torch.stack([w * loss_fn(l, target) for w, l in zip(ds_weights, l_list)]).sum()
             
@@ -304,7 +302,8 @@ def train_one_epoch(epoch, model, loader, optimizer, loss_fn, cfg, device,
                 terms.append(f'softcam-reg={reg_losses_m / nb:.4f}')
             if num_batches and ds_losses_m:
                 terms.append(f'deep-sup={ds_losses_m / nb:.4f}')
-                terms.append(f'mse={mse_losses_m / nb:.4f}')
+                tag = ' [optimized]' if getattr(cfg, 'consistency', 'off') == 'on' else ' [monitor-only]'
+                terms.append(f'mse={mse_losses_m / nb:.4f}{tag}')
             breakdown = f" ({', '.join(terms)})"
         print(f"  Train: Loss={metrics['loss']:.4f}{breakdown}, "
               f"QWK={metrics['qwk']:.4f}, Acc={metrics['accuracy']:.4f}, AUC={metrics['auc_macro']:.4f}")
@@ -567,6 +566,9 @@ class Config:
         self.persistent_workers = True if args.workers > 0 else False
         self.num_classes = args.num_classes
         self.pooling = getattr(args, 'pooling', 'avg')
+
+        # Objective
+        self.consistency = getattr(args, 'consistency', 'off')
         
         # Model (fixed: SegRDNet with RDNet Tiny backbone)
         self.epochs = args.epochs
@@ -757,6 +759,7 @@ def save_checkpoint(ckpt_path, args, model, optimizer, scheduler, epoch,
             'weight_decay': args.weight_decay, 'scheduler_name': args.scheduler,
             'label_smoothing': args.label_smoothing, 'batch_size': args.batch_size,
             'use_softcam_decoder0': args.use_softcam_decoder0,
+            'consistency': getattr(args, 'consistency', 'off'),
         },
         'rng': {
             'torch': torch.get_rng_state(),
@@ -813,6 +816,10 @@ def parse_args():
     parser.add_argument('--num-classes', default=5, type=int)
     parser.add_argument('--pooling', default='avg', choices=['lse', 'avg'], type=str,
                         help='Spatial pooling of the evidence maps: lse (original) or avg')
+
+    # Objective
+    parser.add_argument('--consistency', default='off', choices=['on', 'off'], type=str,
+                        help='Cross-scale MSE consistency term (paper Eq. 7); deep supervision is always on')
     
     # Training - USER SPECIFIED
     parser.add_argument('--epochs', default=20, type=int, help='20 epochs')
@@ -896,8 +903,10 @@ def main():
     print(f"Seed: {args.seed}")
     print(f"Batch Size: {cfg.batch_size}/GPU (effective: {cfg.batch_size * cfg.grad_accum_steps * cfg.world_size} with grad_accum={cfg.grad_accum_steps}, world={cfg.world_size})")
     print(f"Workers: {cfg.num_workers} (persistent: {cfg.persistent_workers})")
+    consistency_txt = 'ON (paper Eq. 7)' if cfg.consistency == 'on' \
+        else 'OFF (mse= still reported, monitor-only)'
     print(f"Loss: CrossEntropy (label_smoothing={cfg.label_smoothing}) + deep supervision "
-          f"0.5/0.25/0.125/0.0625 | consistency MSE: DISABLED (commented out; `mse=` still reported)")
+          f"0.5/0.25/0.125/0.0625 | consistency MSE: {consistency_txt}")
     print(f"Pooling: {cfg.pooling}")
     print(f"Rolling checkpoint.pt: {'saved' if cfg.save_checkpoints else 'DISABLED (--no-checkpoint; wandb + best_model.pth only)'}")
     
@@ -1070,6 +1079,9 @@ def main():
             print(f"WARNING: checkpoint was trained with use_softcam_decoder0="
                   f"{resume_state['config'].get('use_softcam_decoder0')}, "
                   f"current value is {cfg.use_softcam_decoder0}")
+        if resume_state.get('config') and resume_state['config'].get('consistency') != cfg.consistency:
+            print(f"WARNING: checkpoint was trained with consistency="
+                  f"{resume_state['config'].get('consistency')}, current value is {cfg.consistency}")
         print(f'Resumed from {resume_path}: continuing at epoch {start_epoch} '
               f'(best QWK so far {best_metric:.4f} at epoch {best_epoch}). '
               f'Use the same --seed to reproduce the split.')
