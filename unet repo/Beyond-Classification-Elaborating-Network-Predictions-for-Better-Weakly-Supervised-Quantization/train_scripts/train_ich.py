@@ -458,7 +458,13 @@ def tiny_overfit(cfg, model, optimizer, loss_fn, amp_autocast=suppress, loss_sca
     """
     total_steps = max(1, int(getattr(cfg, 'tiny_overfit_steps', 50)))
     df = read_metadata(os.path.join(cfg.data_dir, cfg.metadata_file))
-    dataset = ICHDataset(df, os.path.join(cfg.data_dir, cfg.img_dir),
+    img_root = os.path.join(cfg.data_dir, cfg.img_dir)
+    # The first metadata rows may reference images that are not on disk
+    # (partial image folders); overfit the first 64 rows that DO exist.
+    df = filter_missing_images(df, img_root, cfg.img_id_column,
+                               cfg.img_name_column, cfg.img_ext)
+    df = df.head(64)
+    dataset = ICHDataset(df, img_root,
                          label_columns=cfg.label_columns,
                          img_id_column=cfg.img_id_column,
                          img_name_column=cfg.img_name_column,
@@ -912,21 +918,21 @@ def filter_missing_images(df, img_dir, img_id_column, img_name_column, img_ext):
 
     Keeps partial datasets (e.g. a partially downloaded image folder) runnable
     instead of crashing on the first missing file; every drop is reported.
+    Directory contents are listed ONCE and membership checked in a set — one
+    directory read instead of one stat call per row (slow on network mounts
+    like /kaggle/input).
     """
     ids = (df[img_name_column] if img_name_column is not None else df[img_id_column]).astype(str)
     exts = (img_ext if img_ext.startswith('.') else '.' + img_ext,) + IMG_EXTS
-    missing = []
-    for img_id in ids:
-        if img_name_column is not None:
-            ok = os.path.isfile(os.path.join(img_dir, img_id))
-        else:
-            ok = any(os.path.isfile(os.path.join(img_dir, img_id + e)) for e in exts)
-        if not ok:
-            missing.append(img_id)
-    if not missing:
+    present = set(os.listdir(img_dir))
+    if img_name_column is not None:
+        have = ids.isin(present)
+    else:
+        have = ids.map(lambda i: any(i + e in present for e in exts))
+    if have.all():
         return df
-    mask = ~ids.isin(set(missing))
-    kept = df[mask].copy()
+    kept = df[have].copy()
+    missing = ids[~have].tolist()
     print(f'WARNING: {len(missing)} rows reference images that do not exist in {img_dir}; '
           f'they are DROPPED (dataset keeps {len(kept)}/{len(df)} rows). '
           f'First few missing: {missing[:5]}')
@@ -1018,6 +1024,9 @@ def main():
     elif cfg.num_gpus > 1:
         print("  Only one GPU in use; launch via torch.distributed.run to use all GPUs")
     print(f"Epochs: {cfg.epochs}")
+    if cfg.tiny_overfit:
+        print("  ^ banner value only; tiny-overfit mode SKIPS epoch training: "
+              "64 images, fixed optimizer steps, then exits")
     if cfg.smoke or cfg.tiny_overfit:
         modes = []
         if cfg.smoke:
