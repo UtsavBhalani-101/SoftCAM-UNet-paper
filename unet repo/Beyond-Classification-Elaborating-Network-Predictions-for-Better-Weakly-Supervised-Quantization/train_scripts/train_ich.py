@@ -575,6 +575,7 @@ class Config:
         self.val_split = args.val_split
         self.val_fraction = args.val_fraction
         self.max_train_samples = args.max_train_samples
+        self.filter_missing = not args.no_filter_missing
         self.img_size = args.img_size
 
         # Labels / loss
@@ -832,6 +833,8 @@ def parse_args():
                         help='Val fraction for the fallback split (unused when --split-column exists)')
     parser.add_argument('--max-train-samples', default=None, type=int,
                         help='Cap training rows: all positives + seeded-sampled negatives')
+    parser.add_argument('--no-filter-missing', action='store_true', default=False,
+                        help='Fail on missing image files instead of dropping those rows')
 
     # Labels / loss
     parser.add_argument('--label-columns', default=','.join(DEFAULT_LABEL_COLUMNS), type=str,
@@ -904,6 +907,32 @@ def split_integrity_report(df, patient_column, split_column):
     return int((per_patient > 1).sum())
 
 
+def filter_missing_images(df, img_dir, img_id_column, img_name_column, img_ext):
+    """Drop rows whose image file does not exist (same extension fallback as ICHDataset).
+
+    Keeps partial datasets (e.g. a partially downloaded image folder) runnable
+    instead of crashing on the first missing file; every drop is reported.
+    """
+    ids = (df[img_name_column] if img_name_column is not None else df[img_id_column]).astype(str)
+    exts = (img_ext if img_ext.startswith('.') else '.' + img_ext,) + IMG_EXTS
+    missing = []
+    for img_id in ids:
+        if img_name_column is not None:
+            ok = os.path.isfile(os.path.join(img_dir, img_id))
+        else:
+            ok = any(os.path.isfile(os.path.join(img_dir, img_id + e)) for e in exts)
+        if not ok:
+            missing.append(img_id)
+    if not missing:
+        return df
+    mask = ~ids.isin(set(missing))
+    kept = df[mask].copy()
+    print(f'WARNING: {len(missing)} rows reference images that do not exist in {img_dir}; '
+          f'they are DROPPED (dataset keeps {len(kept)}/{len(df)} rows). '
+          f'First few missing: {missing[:5]}')
+    return kept
+
+
 def load_and_split_data(args, cfg):
     """Read metadata, validate the schema, resolve the train/val split, sample the subset.
 
@@ -963,6 +992,13 @@ def load_and_split_data(args, cfg):
 
     train_df = sample_training_subset(train_df, cfg.label_columns, cfg.max_train_samples, args.seed)
 
+    if cfg.filter_missing:
+        img_root = os.path.join(cfg.data_dir, cfg.img_dir)
+        train_df = filter_missing_images(train_df, img_root, cfg.img_id_column,
+                                         cfg.img_name_column, cfg.img_ext)
+        val_df = filter_missing_images(val_df, img_root, cfg.img_id_column,
+                                       cfg.img_name_column, cfg.img_ext)
+
     report_label_composition(train_df, cfg.label_columns, 'train')
     report_label_composition(val_df, cfg.label_columns, 'val')
     return train_df, val_df
@@ -999,6 +1035,7 @@ def main():
     print(f"Labels ({cfg.num_classes}): {cfg.label_columns}")
     print(f"Pooling: {cfg.pooling}")
     print(f"Data: {os.path.join(cfg.data_dir, cfg.metadata_file)} | images: {os.path.join(cfg.data_dir, cfg.img_dir)}")
+    print(f"Missing images: {'FAIL the run' if not cfg.filter_missing else 'dropped with a warning'}")
     print(f"Split: precomputed '{cfg.split_column}' column when present "
           f"(fallback: patient-level on '{cfg.patient_column}', val fraction {cfg.val_fraction}, seed {args.seed})")
     print(f"Rolling checkpoint.pt: {'saved' if cfg.save_checkpoints else 'DISABLED (--no-checkpoint; wandb + best_model.pth only)'}")

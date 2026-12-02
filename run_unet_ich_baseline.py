@@ -49,6 +49,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--val-split", default="val")
     parser.add_argument("--max-train-samples", default=None, type=int,
                         help="Cap training rows (all positives + sampled negatives)")
+    parser.add_argument("--no-filter-missing", action="store_true",
+                        help="Fail on missing image files instead of dropping those rows")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=32, help="Target effective batch size (grad accumulation)")
     parser.add_argument("--workers", type=int, default=4)
@@ -179,6 +181,8 @@ def main() -> int:
         command.extend(["--img-name-column", args.img_name_column])
     if args.max_train_samples is not None:
         command.extend(["--max-train-samples", str(args.max_train_samples)])
+    if args.no_filter_missing:
+        command.append("--no-filter-missing")
     if args.resume:
         command.extend(["--resume", args.resume])
     if args.smoke:
