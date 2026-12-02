@@ -401,6 +401,18 @@ def main():
     if missing:
         raise SystemExit(f'Label columns {missing} not found; available: {list(df.columns)}')
 
+    # Pick only from images that exist on disk (partial image folders): one
+    # directory listing + set lookups, mirroring the trainer's filter.
+    img_root = os.path.join(args.data_dir, args.img_dir)
+    id_col = args.img_name_column if args.img_name_column else args.img_id_column
+    exts = (args.img_ext if args.img_ext.startswith('.') else '.' + args.img_ext,) + IMG_EXTS
+    present = set(os.listdir(img_root))
+    have = df[id_col].astype(str).map(lambda i: any(i + e in present for e in exts))
+    if not have.all():
+        print(f'WARNING: {int((~have).sum())} rows reference images missing from {img_root}; '
+              f'picking from the {int(have.sum())} available')
+        df = df[have].copy()
+
     picks = pick_images(df, label_names, args.num_images, args.img_id_column, args.img_name_column)
     dataset = ICHDataset(df, os.path.join(args.data_dir, args.img_dir),
                          label_columns=label_names,
