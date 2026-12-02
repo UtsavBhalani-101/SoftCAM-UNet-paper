@@ -78,3 +78,5 @@ requirements_aptos.txt
 softcam repo/SoftCAM/softcam.md
 extras/
 papers/
+RSNA ICH/
+rsna_patients/
