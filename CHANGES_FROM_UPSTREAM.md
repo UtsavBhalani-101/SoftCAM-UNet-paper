@@ -15,6 +15,14 @@ loss, or training objective was changed as part of the repository cleanup.
   variables and relative output defaults; project launchers pass resolved paths.
 - Project launchers were moved into `scripts/` and updated to locate vendored
   code under `third_party/`.
+- Added a project-level `train_scripts` package marker for module-based
+  SegRDNet training imports.
+- Output paths now point to project run folders; launchers write config and
+  metric JSON files and move SoftCAM heatmaps under `figures/`. The trainers'
+  save-path helpers now use the caller-provided run directory directly.
+- Added separate CPU and CUDA 11.8 dependency manifests. These are candidate
+  pins and have not been installed or tested; the upstream SoftCAM lock file
+  itself was not modified.
 
 These path/import changes have not yet been validated by training runs. They
 should be checked in the later smoke-verification step.

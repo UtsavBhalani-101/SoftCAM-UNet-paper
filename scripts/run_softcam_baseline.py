@@ -24,6 +24,7 @@ import argparse
 import sys
 from datetime import datetime
 from pathlib import Path
+from _run_artifacts import prepare_run, write_metrics
 
 try:
     import torch
@@ -119,8 +120,21 @@ def main() -> int:
 
     gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
     softcam_batch_size = max(1, math.ceil(args.batch_size / max(1, gpu_count)))
-    run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive_dir = output_root / "softcam_baseline_raw_logs" / run_id
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    run_dir = output_root / f"softcam_{run_id}"
+    log_path = prepare_run(run_dir, {
+        "model": "SoftCAM",
+        "dataset": "APTOS 2019",
+        "data_dir": data_dir,
+        "epochs": args.epochs,
+        "batch_size_target": args.batch_size,
+        "batch_size_passed_to_trainer": softcam_batch_size,
+        "workers": args.workers,
+        "image_size": args.img_size,
+        "seed": args.seed,
+        "network": args.softcam_network,
+        "map_regularization": "disabled by APTOS trainer",
+    })
 
     command = [
         sys.executable or "python", "-m", "train_aptos",
@@ -131,7 +145,7 @@ def main() -> int:
         "--seed", str(args.seed),
         "--network", args.softcam_network,
         "--batch-size", str(softcam_batch_size),
-        "--output", str(output_root / "softcam" / run_id),
+        "--output", str(run_dir),
     ]
     if args.resume:
         command.extend(["--resume", args.resume])
@@ -157,12 +171,13 @@ def main() -> int:
         print("  wandb: off")
     if args.resume:
         print(f"  Resuming from: {args.resume}")
-    print(f"  Raw Markdown log: {archive_dir / 'softcam.md'}")
+    print(f"  Run directory: {run_dir}")
 
     print(f"\n{'=' * 72}\nStarting SoftCAM\n{'=' * 72}")
-        return_code, output = run_and_archive("SoftCAM vanilla", command, softcam_dir, archive_dir / "softcam.md")
+    return_code, output = run_and_archive("SoftCAM vanilla", command, softcam_dir, log_path)
+    write_metrics(run_dir, "SoftCAM", return_code, output)
 
-    summary_path = archive_dir / "baseline_summary.md"
+    summary_path = run_dir / "baseline_summary.md"
     with summary_path.open("w", encoding="utf-8") as summary:
         summary.write("# SoftCAM APTOS baseline\n\n")
         summary.write(f"- Seed: {args.seed}\n- Epochs: {args.epochs}\n")
@@ -175,7 +190,7 @@ def main() -> int:
         summary.write("| Model | Exit code | Best validation QWK | Raw output |\n")
         summary.write("|---|---:|---:|---|\n")
         summary.write(
-            f"| SoftCAM | {return_code} | {extract_best_qwk(output)} | [softcam.md](softcam.md) |\n"
+            f"| SoftCAM | {return_code} | {extract_best_qwk(output)} | [train.md](logs/train.md) |\n"
         )
 
     print(f"\nBaseline summary: {summary_path}")

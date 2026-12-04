@@ -1,0 +1,6 @@
+# CUDA 11.8 build matching the versions in the vendored SoftCAM lock.
+# This manifest is pinned but has not yet been installed or validated here.
+--extra-index-url https://download.pytorch.org/whl/cu118
+-r requirements-common.txt
+torch==2.0.0+cu118
+torchvision==0.15.1+cu118

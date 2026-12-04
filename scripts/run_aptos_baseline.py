@@ -22,6 +22,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from _run_artifacts import prepare_run, write_metrics
 
 try:
     import torch
@@ -114,10 +115,26 @@ def main() -> int:
 
     gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
     softcam_batch_size = max(1, math.ceil(args.batch_size / max(1, gpu_count)))
-    run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive_dir = output_root / "aptos_baseline_raw_logs" / run_id
-    softcam_output = str(output_root / "softcam" / run_id)
-    unet_output = str(output_root / "segrdnet" / run_id)
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    group_dir = output_root / f"aptos_baselines_{run_id}"
+    softcam_dir = group_dir / "softcam"
+    unet_dir = group_dir / "segrdnet"
+    softcam_log = prepare_run(softcam_dir, {
+        "model": "SoftCAM", "dataset": "APTOS 2019", "data_dir": data_dir,
+        "epochs": args.epochs, "batch_size_target": args.batch_size,
+        "batch_size_passed_to_trainer": softcam_batch_size,
+        "workers": args.workers, "image_size": args.img_size, "seed": args.seed,
+        "network": args.softcam_network,
+        "map_regularization": "disabled by APTOS trainer",
+    })
+    unet_log = prepare_run(unet_dir, {
+        "model": "SegRDNet", "dataset": "APTOS 2019", "data_dir": data_dir,
+        "epochs": args.epochs, "batch_size_target": args.batch_size,
+        "workers": args.workers, "image_size": args.img_size, "seed": args.seed,
+        "pooling": "avg", "consistency": "off", "softcam_decoder0": False,
+    })
+    softcam_output = str(softcam_dir)
+    unet_output = str(unet_dir)
 
     common = [
         "--data-dir", str(data_dir),
@@ -145,19 +162,20 @@ def main() -> int:
     print("  SegRDNet multi-scale consistency loss: not added by its APTOS trainer")
     print(f"  Target effective batch size: {args.batch_size}")
     print(f"  GPU count: {gpu_count}; SoftCAM per-GPU batch argument: {softcam_batch_size}")
-    print(f"  Raw Markdown logs: {archive_dir}")
+    print(f"  Run directory: {group_dir}")
 
     results: list[tuple[str, int, str, Path]] = []
-    for label, command, cwd, filename in (
-        ("SoftCAM", softcam_command, softcam_dir, "softcam.md"),
-        ("SegRDNet without consistency loss", unet_command, unet_dir, "unet.md"),
+    for label, model, command, cwd, log_path in (
+        ("SoftCAM", "SoftCAM", softcam_command, softcam_script.parent, softcam_log),
+        ("SegRDNet without consistency loss", "SegRDNet", unet_command, unet_script.parent.parent, unet_log),
     ):
-        log_path = archive_dir / filename
         print(f"\n{'=' * 72}\nStarting {label}\n{'=' * 72}")
         return_code, output = run_and_archive(label, command, cwd, log_path)
+        run_dir = log_path.parent.parent
+        write_metrics(run_dir, model, return_code, output)
         results.append((label, return_code, extract_best_qwk(output), log_path))
 
-    summary_path = archive_dir / "baseline_summary.md"
+    summary_path = group_dir / "baseline_summary.md"
     with summary_path.open("w", encoding="utf-8") as summary:
         summary.write("# APTOS baseline comparison\n\n")
         summary.write(f"- Seed: {args.seed}\n- Epochs: {args.epochs}\n")
@@ -167,7 +185,7 @@ def main() -> int:
         summary.write("| Model | Exit code | Best validation QWK | Raw output |\n")
         summary.write("|---|---:|---:|---|\n")
         for label, return_code, qwk, log_path in results:
-            summary.write(f"| {label} | {return_code} | {qwk} | [{log_path.name}]({log_path.name}) |\n")
+            summary.write(f"| {label} | {return_code} | {qwk} | [{log_path.parent.parent.name}/logs/train.md]({log_path.parent.parent.name}/logs/train.md) |\n")
 
     print(f"\nBaseline summary: {summary_path}")
     return 0 if all(return_code == 0 for _, return_code, _, _ in results) else 1

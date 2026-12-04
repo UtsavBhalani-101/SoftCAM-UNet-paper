@@ -148,7 +148,7 @@ def main() -> int:
 
     gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
     use_ddp = gpu_count > 1 and not args.no_multi_gpu
-    run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     archive_dir = output_root / "segrdnet_ich_baseline_raw_logs" / run_id
 
     interpreter = sys.executable or "python"

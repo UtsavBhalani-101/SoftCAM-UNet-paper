@@ -610,8 +610,8 @@ def set_random_seed(seed):
 
 
 def load_save_paths(cfg):
-    save_path = os.path.join(cfg.save_path, 'segrdnet', datetime.now().strftime("%Y%m%d-%H%M%S"))
-    return save_path
+    # Portability-only change: the launcher supplies a unique run directory.
+    return cfg.save_path
 
 
 # =============================================================================

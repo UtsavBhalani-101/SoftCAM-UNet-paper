@@ -54,9 +54,12 @@ python scripts/run_unet_baseline.py --pooling lse --consistency off
 python scripts/run_aptos_baseline.py
 ```
 
-Each runner accepts `--data-dir` and `--output`. By default, per-run files go
-under `results/`; raw launcher logs go under a timestamped subfolder there.
-The combined runner executes SoftCAM first, then SegRDNet.
+Each runner accepts `--data-dir` and `--output`. By default, each run gets a
+timestamped folder under `results/` containing `config.json`, `metrics.json`,
+`logs/train.md`, and `figures/`. Trainer-owned checkpoints, TensorBoard files,
+and CSV summaries may also appear at the run root. The combined runner puts
+the two per-model folders and a group summary in one timestamped folder. See
+`docs/run_artifacts.md` for the schema and metric meanings.
 
 The launchers currently retain the project-specific baseline settings: SoftCAM
 uses its APTOS trainer without activation-map L1/L2 regularization; SegRDNet
@@ -72,9 +75,18 @@ specific to the local RSNA preparation and must be supplied explicitly.
 
 ## Environment
 
-The vendored SoftCAM folder includes its upstream requirements file. The
-repository does not yet have a reconciled shared environment specification;
-dependency pinning and fresh-environment smoke verification remain to be done.
+Python 3.10 is the intended interpreter. Install the CPU build for local setup
+checks:
+
+```bash
+python -m pip install -r requirements-cpu.txt
+```
+
+For CUDA 11.8, use `python -m pip install -r requirements.txt`. Both manifests
+use shared pins in `requirements-common.txt`. These pins have not yet been
+installed or validated in a fresh environment; do not treat them as tested
+until verification is complete. The original SoftCAM requirements remain in
+`third_party/softcam/requirements.txt`.
 
 ## Results and research status
 

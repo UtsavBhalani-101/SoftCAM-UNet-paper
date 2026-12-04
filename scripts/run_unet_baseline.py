@@ -25,6 +25,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from _run_artifacts import prepare_run, write_metrics
 
 try:
     import torch
@@ -132,8 +133,21 @@ def main() -> int:
 
     gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
     use_ddp = gpu_count > 1 and not args.no_multi_gpu
-    run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive_dir = output_root / "segrdnet_baseline_raw_logs" / run_id
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    run_dir = output_root / f"segrdnet_{run_id}"
+    log_path = prepare_run(run_dir, {
+        "model": "SegRDNet",
+        "dataset": "APTOS 2019",
+        "data_dir": data_dir,
+        "epochs": args.epochs,
+        "batch_size_target": args.batch_size,
+        "workers": args.workers,
+        "image_size": args.img_size,
+        "pooling": args.pooling,
+        "consistency": args.consistency,
+        "seed": args.seed,
+        "softcam_decoder0": False,
+    })
 
     interpreter = sys.executable or "python"
     command = []
@@ -152,7 +166,7 @@ def main() -> int:
         "--consistency", str(args.consistency),
         "--seed", str(args.seed),
         "--batch-size", str(args.batch_size),
-        "--output", str(output_root / "segrdnet" / run_id),
+        "--output", str(run_dir),
     ])
     if args.resume:
         command.extend(["--resume", args.resume])
@@ -190,14 +204,15 @@ def main() -> int:
         print("  wandb: off")
     if args.resume:
         print(f"  Resuming from: {args.resume}")
-    print(f"  Raw Markdown log: {archive_dir / 'unet.md'}")
+    print(f"  Run directory: {run_dir}")
 
     print(f"\n{'=' * 72}\nStarting SegRDNet (UNet)\n{'=' * 72}")
     return_code, output = run_and_archive(
-        "SegRDNet (UNet) vanilla", command, unet_dir, archive_dir / "unet.md"
+        "SegRDNet (UNet) vanilla", command, unet_dir, log_path
     )
+    write_metrics(run_dir, "SegRDNet", return_code, output)
 
-    summary_path = archive_dir / "baseline_summary.md"
+    summary_path = run_dir / "baseline_summary.md"
     with summary_path.open("w", encoding="utf-8") as summary:
         summary.write("# SegRDNet (UNet) APTOS baseline\n\n")
         summary.write(f"- Seed: {args.seed}\n- Epochs: {args.epochs}\n")
@@ -213,7 +228,7 @@ def main() -> int:
         summary.write("| Model | Exit code | Best validation QWK | Raw output |\n")
         summary.write("|---|---:|---:|---|\n")
         summary.write(
-            f"| SegRDNet | {return_code} | {extract_best_qwk(output)} | [unet.md](unet.md) |\n"
+            f"| SegRDNet | {return_code} | {extract_best_qwk(output)} | [train.md](logs/train.md) |\n"
         )
 
     print(f"\nBaseline summary: {summary_path}")
