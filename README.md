@@ -1,69 +1,85 @@
-# MICCAI Paper — Weakly-Supervised DR Grading with Activation Maps
+# SoftCAM and SegRDNet baseline repository
 
-Experimental repository for replicating the method of Chen et al.,
-*Beyond Classification: Elaborating Network Predictions for Better Weakly
-Supervised Quantization* (SegRDNet), on the **APTOS 2019 Blindness Detection**
-dataset — plus SoftCAM as a comparison baseline.
-
-The goal: instead of only classifying diabetic-retinopathy grade, train a
-network whose decoder produces per-class evidence maps that can be inspected
-as heatmaps (LSE vs AVG pooling, GradCAM) and compared across training
-objectives.
+Research code for MICCAI 2027 baseline validation on diabetic retinopathy:
+SoftCAM and Chen & Kuo's SegRDNet are kept as separate third-party codebases.
+This phase does not combine the methods or change model and loss logic.
 
 ## Layout
 
-| Path | What it is |
-|---|---|
-| `run_unet_baseline.py` | Entry point: runs the SegRDNet (UNet) APTOS baseline, auto-DDP on multi-GPU, archives raw console output. |
-| `run_softcam_baseline.py` | Entry point: runs the vanilla SoftCAM APTOS baseline (final-decoder CE only, no L1/L2 activation penalty). |
-| `run_aptos_baseline.py` | Runs both baselines in sequence, streaming and archiving logs. |
-| `unet repo/Beyond-Classification-.../` | Adapted copy of the author's official repo (RDNet-T encoder + 4-stage UNet decoder, `fc0–fc3` + LSE/AVG pooling heads at 16→128 px). |
-| `unet repo/.../train_scripts/train_aptos.py` | APTOS trainer: CE + deep supervision (`0.5/0.25/0.125/0.0625`); the cross-scale consistency MSE term is currently **commented out** (see note below). |
-| `unet repo/.../train_scripts/visualize_explanations.py` | Regenerates LSE/AVG heatmaps and GradCAM overlays from trained checkpoints (`--lse-checkpoint`, `--avg-checkpoint`, `--mode maps/gradcam/both`). |
-| `softcam repo/SoftCAM/` | SoftCAM reference implementation, with its own `train_aptos.py`. |
-| `papers/` | Reference PDFs (Chen SegRDNet, SoftCAM). |
-| `extras/` | Kaggle helpers: data loaders, stratified sampling, older runner scripts, requirements. |
-| `deliverables/` | Generated slide decks comparing baselines and visualizations. |
-| `logs/` | Archived run outputs. |
+- `third_party/softcam/`: SoftCAM source and its APTOS trainer.
+- `third_party/chen_unet/`: SegRDNet source, APTOS trainer, and separate ICH tools.
+- `scripts/`: APTOS and ICH launchers.
+- `configs/`: experiment configuration area.
+- `src/`: project-owned shared code area.
+- `results/`: local run output (ignored by Git).
+- `reports/`: baseline comparison report area.
+- `docs/`: project notes and integration questions.
 
-## Usage (Kaggle / local with GPU)
+## APTOS data
+
+Download the APTOS 2019 Blindness Detection competition files from Kaggle and
+extract them so the data root contains:
+
+```text
+<APTOS_DATA_ROOT>/
+  train.csv
+  train_images/
+  test.csv
+  test_images/
+```
+
+Point `MICCAI_DATA_ROOT` at that directory or supply `--data-dir` to a runner.
+The current trainers form their validation split from the labeled `train.csv`;
+the competition `test.csv` has no labels and is not used for validation metrics.
+
+PowerShell:
+
+```powershell
+$env:MICCAI_DATA_ROOT = 'D:\data\aptos'
+```
+
+Bash:
 
 ```bash
-# SegRDNet baseline, LSE pooling (paper's choice)
-python run_unet_baseline.py --epochs 6 --pooling lse --wandb
-
-# Ablation: AVG pooling
-python run_unet_baseline.py --epochs 6 --pooling avg
-
-# Vanilla SoftCAM baseline
-python run_softcam_baseline.py
+export MICCAI_DATA_ROOT=/data/aptos
 ```
 
-After training, visualize explanations:
+## Run the APTOS baselines
+
+From the repository root, with the required Python environment active:
 
 ```bash
-python "unet repo/Beyond-Classification-Elaborating-Network-Predictions-for-Better-Weakly-Supervised-Quantization/train_scripts/visualize_explanations.py" \
-    --lse-checkpoint <lse_run>/best_model.pth \
-    --avg-checkpoint <avg_run>/best_model.pth \
-    --mode both --out-dir explanations_out
+python scripts/run_softcam_baseline.py
+python scripts/run_unet_baseline.py --pooling lse --consistency off
+python scripts/run_aptos_baseline.py
 ```
 
-## Training objective status
+Each runner accepts `--data-dir` and `--output`. By default, per-run files go
+under `results/`; raw launcher logs go under a timestamped subfolder there.
+The combined runner executes SoftCAM first, then SegRDNet.
 
-Current `train_aptos.py` loss (stage-2 recipe from the author repo, adapted
-from BCE to CE for APTOS's single-label task):
+The launchers currently retain the project-specific baseline settings: SoftCAM
+uses its APTOS trainer without activation-map L1/L2 regularization; SegRDNet
+uses deep supervision with consistency off by default. These are not claims
+that the paper's full reported protocols or metrics have been reproduced.
 
-```
-loss = CE(l_out_3)
-     + 0.5·CE(l0) + 0.25·CE(l1) + 0.125·CE(l2) + 0.0625·CE(l3)   # deep supervision
-     # + 0.5·mse(f3,f2) + 0.25·mse(f2,f1) + 0.125·mse(f1,f0)     # consistency — DISABLED
-```
+## RSNA ICH workflow
 
-- **Deep supervision** is active.
-- **Consistency MSE** is commented out (single marked line in `train_aptos.py`)
-  so the two pooling variants can be tested without it. The `mse=` value is
-  still computed and printed each epoch as a monitor-only metric. Re-enable
-  the marked line to restore the full paper objective.
-- Run logs state the active objective in the startup banner
-  (`consistency MSE: DISABLED`) and per-epoch breakdown (`ce=`, `deep-sup=`,
-  `mse=`), so archived runs are unambiguous.
+This is a separate experiment, not an APTOS grading baseline. Set
+`MICCAI_RSNA_ICH_DATA_ROOT` or pass `--data-dir`, then run
+`python scripts/run_unet_ich_baseline.py`. Its metadata and image layout are
+specific to the local RSNA preparation and must be supplied explicitly.
+
+## Environment
+
+The vendored SoftCAM folder includes its upstream requirements file. The
+repository does not yet have a reconciled shared environment specification;
+dependency pinning and fresh-environment smoke verification remain to be done.
+
+## Results and research status
+
+No paper metric is filled in by this README. Result tables must use values from
+actual runs or traceable existing logs, and leave unrun values blank. APTOS
+trainers currently expose classification metrics; requested explanation
+faithfulness and top-k metrics need explicit evaluation code and data. See
+`docs/` for follow-up protocol and integration notes.

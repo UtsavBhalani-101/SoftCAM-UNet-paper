@@ -52,7 +52,6 @@ from torchmetrics.functional.classification import multiclass_auroc, multiclass_
 # =============================================================================
 # IMPORT EXISTING CHEN'S UNET MODEL CODE
 # =============================================================================
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root
 from models.model_segrdnet import SegRDNet
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -805,8 +804,8 @@ def load_checkpoint(path, model, optimizer, scheduler, device):
 def parse_args():
     parser = argparse.ArgumentParser(description="Chen's Unet (SegRDNet) APTOS 2019 Training")
     
-    # Data paths (Kaggle default)
-    parser.add_argument('--data-dir', default='/kaggle/input/competitions/aptos2019-blindness-detection', type=str)
+    # Portability-only change: accept a caller path or MICCAI_DATA_ROOT.
+    parser.add_argument('--data-dir', default=os.environ.get('MICCAI_DATA_ROOT'), type=str)
     parser.add_argument('--train-csv', default='train.csv', type=str)
     parser.add_argument('--test-csv', default='test.csv', type=str)
     parser.add_argument('--train-img-dir', default='train_images', type=str)
@@ -849,7 +848,7 @@ def parse_args():
     
     # System
     parser.add_argument('--seed', default=42, type=int)
-    parser.add_argument('--output', default='/kaggle/working/segrdnet_aptos', type=str)
+    parser.add_argument('--output', default='results/segrdnet_aptos', type=str)
     parser.add_argument('--log-interval', default=20, type=int)
     parser.add_argument('--amp', action='store_true', default=True)
     parser.add_argument('--no-amp', dest='amp', action='store_false')
@@ -873,6 +872,8 @@ def parse_args():
                         help='Optimizer steps for --tiny-overfit (50 default; use 200+ for this 58M-param model)')
     
     args = parser.parse_args()
+    if not args.data_dir:
+        parser.error('Set MICCAI_DATA_ROOT or pass --data-dir to the APTOS dataset directory.')
     if args.smoke:
         args.epochs = min(args.epochs, 2)
     return args

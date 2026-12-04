@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Run the SegRDNet (UNet) APTOS baseline and archive raw console output.
+"""Run the SegRDNet (UNet) RSNA ICH baseline and archive raw console output.
+
+Mirror of run_unet_baseline.py for the multi-label ICH runs. Differences:
+the trainer is train_scripts/train_ich.py (BCE, patient-level split, AUROC),
+a --consistency {on,off} flag selects the paper's Eq. 7 consistency term,
+and the summary reports best validation macro AUROC instead of QWK.
 
 Multi-GPU: when more than one GPU is visible, the trainer is launched through
-torch.distributed.run (DDP, one process per GPU). SegRDNet's forward hooks are
-per-process under DDP, so multi-scale feature extraction stays consistent -
-nn.DataParallel would race on the hook target. Pass --no-multi-gpu to keep a
-single-GPU run. The trainer caps the per-step batch size and compensates with
-gradient accumulation, so the target effective batch size is forwarded as-is.
-Each epoch prints a compact summary (loss, eval metrics, val QWK/AUC, recall
-by grade, predicted counts, per-epoch confusion matrix), a rolling resumable
-checkpoint.pt, and the full settings incl. the seed are printed at startup.
+torch.distributed.run (DDP, one process per GPU). Pass --no-multi-gpu to keep
+a single-GPU run. The trainer caps the per-step batch size and compensates
+with gradient accumulation, so the target effective batch size is forwarded.
 
-Run from the project root (or pass --project-root) in Kaggle.
+Run from the project root (or pass --project-root). Set
+MICCAI_RSNA_ICH_DATA_ROOT or pass --data-dir.
 """
 
 from __future__ import annotations
@@ -33,11 +34,24 @@ except ImportError as exc:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument(
-        "--data-dir",
-        default="/kaggle/input/competitions/aptos2019-blindness-detection",
-    )
+    parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--data-dir", type=Path, default=os.environ.get("MICCAI_RSNA_ICH_DATA_ROOT"))
+    parser.add_argument("--metadata-file", default="sample_95k.parquet",
+                        help="Metadata table (parquet or csv) inside --data-dir")
+    parser.add_argument("--img-dir", default="images")
+    parser.add_argument("--label-columns", default="epidural,intraparenchymal,intraventricular,subarachnoid,subdural,any",
+                        help="Comma-separated 0/1 label columns, in model output order")
+    parser.add_argument("--img-id-column", default="image_id")
+    parser.add_argument("--img-name-column", default=None)
+    parser.add_argument("--patient-column", default="patient")
+    parser.add_argument("--split-column", default="split",
+                        help="Precomputed split column in the metadata (empty string to force a seeded re-split)")
+    parser.add_argument("--train-split", default="train")
+    parser.add_argument("--val-split", default="val")
+    parser.add_argument("--max-train-samples", default=None, type=int,
+                        help="Cap training rows (all positives + sampled negatives)")
+    parser.add_argument("--no-filter-missing", action="store_true",
+                        help="Fail on missing image files instead of dropping those rows")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=32, help="Target effective batch size (grad accumulation)")
     parser.add_argument("--workers", type=int, default=4)
@@ -47,13 +61,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--consistency", default="off", choices=["on", "off"], type=str,
                         help="Cross-scale MSE consistency term (paper Eq. 7); deep supervision is always on")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--output", default="/kaggle/working/segrdnet_baseline")
+    parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--no-multi-gpu", action="store_true",
                         help="Force single-GPU training even when multiple GPUs are visible")
     parser.add_argument("--smoke", action="store_true",
                         help="Smoke test: train on 200 images, 2 epochs")
     parser.add_argument("--tiny-overfit", action="store_true",
-                        help="Overfit 64 images for N steps and print training accuracy, then exit")
+                        help="Overfit 64 images for N steps and print label accuracy, then exit")
     parser.add_argument("--tiny-overfit-steps", type=int, default=50,
                         help="Optimizer steps for --tiny-overfit (use 200+ for this 58M-param model)")
     # wandb / resume pass-through
@@ -110,43 +124,51 @@ def run_and_archive(label: str, command: list[str], cwd: Path, log_path: Path) -
     return return_code, "".join(captured)
 
 
-def extract_best_qwk(output: str) -> str:
-    matches = re.findall(r"Best validation QWK:\s*([0-9.]+)\s+at epoch\s+(\d+)", output)
+def extract_best_metric(output: str) -> str:
+    matches = re.findall(r"Best validation AUROC \(macro\):\s*([0-9.]+)\s+at epoch\s+(\d+)", output)
     return f"{matches[-1][0]} (epoch {matches[-1][1]})" if matches else "not found"
 
 
 def find_unet_script(root: Path) -> Path:
-    repo_names = ["unet repo", "unet_repo"]
-    unet_project = "Beyond-Classification-Elaborating-Network-Predictions-for-Better-Weakly-Supervised-Quantization"
-    candidates = [
-        root / repo_name / unet_project / "train_scripts" / "train_aptos.py"
-        for repo_name in repo_names
-    ]
-    script = next((path for path in candidates if path.is_file()), None)
-    if script is None:
-        raise SystemExit("Could not locate UNet train_scripts/train_aptos.py under the project root.")
+    script = root / "third_party" / "chen_unet" / "train_scripts" / "train_ich.py"
+    if not script.is_file():
+        raise SystemExit("Could not locate UNet train_scripts/train_ich.py under the project root.")
     return script
 
 
 def main() -> int:
     args = parse_args()
     root = args.project_root.resolve()
+    if not args.data_dir:
+        raise SystemExit("Set MICCAI_RSNA_ICH_DATA_ROOT or pass --data-dir to the RSNA ICH data directory.")
+    data_dir = Path(args.data_dir).resolve()
+    output_root = (args.output or root / "results").resolve()
     unet_script = find_unet_script(root)
-    unet_dir = unet_script.parent
+    unet_dir = unet_script.parent.parent
 
     gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
     use_ddp = gpu_count > 1 and not args.no_multi_gpu
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive_dir = Path(args.output) / "baseline_raw_logs" / run_id
+    archive_dir = output_root / "segrdnet_ich_baseline_raw_logs" / run_id
 
     interpreter = sys.executable or "python"
     command = []
     if use_ddp:
         command.extend([interpreter, "-m", "torch.distributed.run",
-                        "--standalone", f"--nproc_per_node={gpu_count}"])
-    command.append(str(unet_script))
+                        "--standalone", f"--nproc_per_node={gpu_count}", "--module"])
+    else:
+        command.extend([interpreter, "-m"])
+    command.append("train_scripts.train_ich")
     command.extend([
-        "--data-dir", args.data_dir,
+        "--data-dir", str(data_dir),
+        "--metadata-file", args.metadata_file,
+        "--img-dir", args.img_dir,
+        "--label-columns", args.label_columns,
+        "--img-id-column", args.img_id_column,
+        "--patient-column", args.patient_column,
+        "--split-column", args.split_column,
+        "--train-split", args.train_split,
+        "--val-split", args.val_split,
         "--epochs", str(args.epochs),
         "--workers", str(args.workers),
         "--img-size", str(args.img_size),
@@ -154,13 +176,18 @@ def main() -> int:
         "--consistency", str(args.consistency),
         "--seed", str(args.seed),
         "--batch-size", str(args.batch_size),
-        "--output", str(Path(args.output) / "segrdnet"),
+        "--output", str(output_root / "segrdnet_ich" / run_id),
     ])
+    if args.img_name_column:
+        command.extend(["--img-name-column", args.img_name_column])
+    if args.max_train_samples is not None:
+        command.extend(["--max-train-samples", str(args.max_train_samples)])
+    if args.no_filter_missing:
+        command.append("--no-filter-missing")
     if args.resume:
         command.extend(["--resume", args.resume])
     if args.smoke:
         command.append("--smoke")
-    # wandb is the only monitoring; no rolling checkpoint.pt is written.
     # best_model.pth is still saved - the final evaluation and the
     # explanation visualizations both load it.
     command.append("--no-checkpoint")
@@ -175,12 +202,18 @@ def main() -> int:
         if args.wandb_run_name:
             command.extend(["--wandb-run-name", args.wandb_run_name])
 
+    run_name = f"SegRDNet (UNet) ICH pooling={args.pooling} consistency={args.consistency}"
     print("Baseline settings:")
-    print("  Model: SegRDNet (UNet) baseline, SoftCAM Decoder 0 head disabled")
+    print("  Model: SegRDNet (UNet) baseline, multi-label ICH (BCE + deep supervision)")
     print(f"  Pooling: {args.pooling}")
     print(f"  Consistency MSE (Eq. 7): {args.consistency}")
     print("  Epochs:", args.epochs)
     print("  Seed:", args.seed)
+    print(f"  Data: {Path(args.data_dir) / args.metadata_file}")
+    print(f"  Labels: {args.label_columns}")
+    print(f"  Patient split column: {args.patient_column}")
+    if args.max_train_samples is not None:
+        print(f"  Training subset cap: {args.max_train_samples} (positives kept, negatives sampled)")
     print(f"  Target effective batch size: {args.batch_size}")
     print(f"  GPU count: {gpu_count}; training "
           + (f"multi-GPU via DDP ({gpu_count} processes)" if use_ddp else "single-GPU"))
@@ -194,28 +227,31 @@ def main() -> int:
         print(f"  Resuming from: {args.resume}")
     print(f"  Raw Markdown log: {archive_dir / 'unet.md'}")
 
-    print(f"\n{'=' * 72}\nStarting SegRDNet (UNet)\n{'=' * 72}")
+    print(f"\n{'=' * 72}\nStarting {run_name}\n{'=' * 72}")
     return_code, output = run_and_archive(
-        "SegRDNet (UNet) vanilla", command, unet_dir, archive_dir / "unet.md"
+        run_name, command, unet_dir, archive_dir / "unet.md"
     )
 
     summary_path = archive_dir / "baseline_summary.md"
     with summary_path.open("w", encoding="utf-8") as summary:
-        summary.write("# SegRDNet (UNet) APTOS baseline\n\n")
+        summary.write("# SegRDNet (UNet) RSNA ICH baseline\n\n")
         summary.write(f"- Seed: {args.seed}\n- Epochs: {args.epochs}\n")
         summary.write(f"- Pooling: {args.pooling}\n")
         summary.write(f"- Consistency MSE (Eq. 7): {args.consistency}\n")
+        summary.write(f"- Labels: {args.label_columns}\n")
+        summary.write(f"- Data: {Path(args.data_dir) / args.metadata_file}\n")
+        if args.max_train_samples is not None:
+            summary.write(f"- Training subset cap: {args.max_train_samples}\n")
         summary.write(f"- Rolling checkpoint.pt: disabled (wandb + best_model.pth only)\n")
         summary.write(f"- Network: SegRDNet (RDNet Tiny backbone)\n")
         summary.write(f"- Target effective batch size: {args.batch_size}\n")
         summary.write(f"- wandb: {'on, project ' + args.wandb_project if args.wandb else 'off'}\n")
         if args.resume:
-            summary.write(f"- Resumed from: {args.resume}\n")
-        summary.write("- SoftCAM Decoder 0 head: disabled (baseline)\n\n")
-        summary.write("| Model | Exit code | Best validation QWK | Raw output |\n")
+            summary.write(f"- Resumed from: {args.resume}\n\n")
+        summary.write("| Model | Exit code | Best validation AUROC (macro) | Raw output |\n")
         summary.write("|---|---:|---:|---|\n")
         summary.write(
-            f"| SegRDNet | {return_code} | {extract_best_qwk(output)} | [unet.md](unet.md) |\n"
+            f"| SegRDNet | {return_code} | {extract_best_metric(output)} | [unet.md](unet.md) |\n"
         )
 
     print(f"\nBaseline summary: {summary_path}")

@@ -39,8 +39,6 @@ from torchmetrics.functional.classification import multiclass_auroc, multiclass_
 # =============================================================================
 # IMPORT EXISTING SOFTCAM MODEL CODE
 # =============================================================================
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-
 from modules.models import FullyConvModel, ConvClassifier
 from modules.loss import FocalLoss, KappaLoss
 from utils.func import one_hot
@@ -794,8 +792,8 @@ def load_save_paths(cfg):
 def parse_args():
     parser = argparse.ArgumentParser(description='SoftCAM APTOS 2019 Training')
     
-    # Data paths (Kaggle default)
-    parser.add_argument('--data-dir', default='/kaggle/input/competitions/aptos2019-blindness-detection', type=str)
+    # Portability-only change: accept a caller path or MICCAI_DATA_ROOT.
+    parser.add_argument('--data-dir', default=os.environ.get('MICCAI_DATA_ROOT'), type=str)
     parser.add_argument('--train-csv', default='train.csv', type=str)
     parser.add_argument('--test-csv', default='test.csv', type=str)
     parser.add_argument('--train-img-dir', default='train_images', type=str)
@@ -836,7 +834,7 @@ def parse_args():
     parser.add_argument('--seed', default=42, type=int)
     parser.add_argument('--train-eval-n', default=500, type=int,
                         help='Number of training images re-evaluated with val transforms each epoch')
-    parser.add_argument('--output', default='/kaggle/working/softcam_aptos', type=str)
+    parser.add_argument('--output', default='results/softcam_aptos', type=str)
     parser.add_argument('--log-interval', default=20, type=int)
     parser.add_argument('--generate-heatmaps', action='store_true', default=True)
 
@@ -855,6 +853,8 @@ def parse_args():
                         help='Overfit check: train on 64 images for 50 optimizer steps, print training accuracy')
 
     args = parser.parse_args()
+    if not args.data_dir:
+        parser.error('Set MICCAI_DATA_ROOT or pass --data-dir to the APTOS dataset directory.')
     if args.smoke:
         args.epochs = min(args.epochs, 2)
     return args

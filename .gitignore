@@ -1,51 +1,52 @@
-# ===== Python =====
+# Python artifacts
 __pycache__/
+.ipynb_checkpoints/
 *.py[cod]
-*$py.class
 *.so
 *.egg-info/
-*.egg
-dist/
 build/
-eggs/
-*.whl
+dist/
 
-# ===== Jupyter Notebook =====
-.ipynb_checkpoints/
+# Environments and secrets
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
 
-# ===== IDE / Editor =====
+# IDE and operating system
 .vscode/
 .idea/
-*.swp
-*.swo
-*~
-.project
-.settings/
-.pptx_build/
-deliverables/
-
-# ===== OS =====
 .DS_Store
 Thumbs.db
 desktop.ini
-ehthumbs.db
+*.swp
+*.swo
 
-# ===== Data / Model Weights =====
+# Data, model weights, and generated runs
+data/
+results/
+checkpoints/
+third_party/chen_unet/experiments_segrd_segmentation_out/
 *.pth
 *.pt
-*.pkl
-*.h5
-*.hdf5
 *.ckpt
-*.onnx
-*.pb
 *.safetensors
+*.onnx
 *.npy
 *.npz
+*.h5
+*.hdf5
 *.model
 *.weights
+*.log
+events.out.tfevents.*
 
-# ===== Archives =====
+# Temporary build artifacts and archives
+.pptx_build/
+*.tmp
+*.bak
 *.zip
 *.tar
 *.tar.gz
@@ -53,30 +54,3 @@ ehthumbs.db
 *.bz2
 *.rar
 *.7z
-
-# ===== Experiment Outputs =====
-experiments_segrd_segmentation_out/
-
-# ===== Logs =====
-*.log
-logs/
-
-# ===== Virtual Environments =====
-venv/
-env/
-.env/
-.venv/
-
-# ===== Misc =====
-*.bak
-*.tmp
-
-
-unet repo\Beyond-Classification-Elaborating-Network-Predictions-for-Better-Weakly-Supervised-Quantization\demo_dir
-
-requirements_aptos.txt
-softcam repo/SoftCAM/softcam.md
-extras/
-papers/
-RSNA ICH/
-rsna_patients/

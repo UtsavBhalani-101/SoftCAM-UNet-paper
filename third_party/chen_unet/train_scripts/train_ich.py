@@ -63,7 +63,6 @@ from PIL import Image
 # =============================================================================
 # IMPORT EXISTING CHEN'S UNET MODEL CODE
 # =============================================================================
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root
 from models.model_segrdnet import SegRDNet
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -818,7 +817,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Chen's Unet (SegRDNet) RSNA ICH Training")
 
     # Data paths (defaults match sample_95k.parquet from the RSNA ICH prep)
-    parser.add_argument('--data-dir', default='/kaggle/input/rsna-ich', type=str)
+    # Portability-only change: accept a caller path or MICCAI_RSNA_ICH_DATA_ROOT.
+    parser.add_argument('--data-dir', default=os.environ.get('MICCAI_RSNA_ICH_DATA_ROOT'), type=str)
     parser.add_argument('--metadata-file', default='sample_95k.parquet', type=str,
                         help='Metadata table (parquet or csv), one row per image')
     parser.add_argument('--img-dir', default='images', type=str)
@@ -878,7 +878,7 @@ def parse_args():
 
     # System
     parser.add_argument('--seed', default=42, type=int)
-    parser.add_argument('--output', default='/kaggle/working/segrdnet_ich', type=str)
+    parser.add_argument('--output', default='results/segrdnet_ich', type=str)
     parser.add_argument('--log-interval', default=20, type=int)
     parser.add_argument('--amp', action='store_true', default=True)
     parser.add_argument('--no-amp', dest='amp', action='store_false')
@@ -902,6 +902,8 @@ def parse_args():
                         help='Optimizer steps for --tiny-overfit (50 default; use 200+ for this 58M-param model)')
 
     args = parser.parse_args()
+    if not args.data_dir:
+        parser.error('Set MICCAI_RSNA_ICH_DATA_ROOT or pass --data-dir to the RSNA ICH data directory.')
     if args.smoke:
         args.epochs = min(args.epochs, 2)
     return args

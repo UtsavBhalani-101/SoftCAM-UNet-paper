@@ -9,7 +9,8 @@ activation-map stats), and the full settings incl. the seed are printed at
 startup. All raw stdout/stderr is streamed to the notebook and saved as a
 Markdown log.
 
-Run from the project root (or pass --project-root) in Kaggle.
+Run from the project root (or pass --project-root). Set MICCAI_DATA_ROOT or
+pass --data-dir.
 """
 
 from __future__ import annotations
@@ -32,18 +33,15 @@ except ImportError as exc:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument(
-        "--data-dir",
-        default="/kaggle/input/competitions/aptos2019-blindness-detection",
-    )
+    parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--data-dir", type=Path, default=os.environ.get("MICCAI_DATA_ROOT"))
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=32, help="Target effective global batch size")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--img-size", type=int, default=512)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--softcam-network", default="resnet50")
-    parser.add_argument("--output", default="/kaggle/working/softcam_vanilla_baseline")
+    parser.add_argument("--output", type=Path, default=None)
     # wandb / resume pass-through
     parser.add_argument("--wandb", action="store_true", help="Forward wandb logging to the trainer")
     parser.add_argument("--wandb-project", default="MICCAI", type=str)
@@ -103,12 +101,8 @@ def extract_best_qwk(output: str) -> str:
 
 
 def find_softcam_script(root: Path) -> Path:
-    candidates = [
-        root / "softcam repo" / "SoftCAM" / "train_aptos.py",
-        root / "softcam_repo" / "SoftCAM" / "train_aptos.py",
-    ]
-    script = next((path for path in candidates if path.is_file()), None)
-    if script is None:
+    script = root / "third_party" / "softcam" / "train_aptos.py"
+    if not script.is_file():
         raise SystemExit("Could not locate SoftCAM train_aptos.py under the project root.")
     return script
 
@@ -116,24 +110,28 @@ def find_softcam_script(root: Path) -> Path:
 def main() -> int:
     args = parse_args()
     root = args.project_root.resolve()
+    if not args.data_dir:
+        raise SystemExit("Set MICCAI_DATA_ROOT or pass --data-dir to the APTOS dataset directory.")
+    data_dir = Path(args.data_dir).resolve()
+    output_root = (args.output or root / "results").resolve()
     softcam_script = find_softcam_script(root)
     softcam_dir = softcam_script.parent
 
     gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
     softcam_batch_size = max(1, math.ceil(args.batch_size / max(1, gpu_count)))
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive_dir = Path(args.output) / "baseline_raw_logs" / run_id
+    archive_dir = output_root / "softcam_baseline_raw_logs" / run_id
 
     command = [
-        sys.executable or "python", str(softcam_script),
-        "--data-dir", args.data_dir,
+        sys.executable or "python", "-m", "train_aptos",
+        "--data-dir", str(data_dir),
         "--epochs", str(args.epochs),
         "--workers", str(args.workers),
         "--img-size", str(args.img_size),
         "--seed", str(args.seed),
         "--network", args.softcam_network,
         "--batch-size", str(softcam_batch_size),
-        "--output", str(Path(args.output) / "softcam"),
+        "--output", str(output_root / "softcam" / run_id),
     ]
     if args.resume:
         command.extend(["--resume", args.resume])
@@ -162,7 +160,7 @@ def main() -> int:
     print(f"  Raw Markdown log: {archive_dir / 'softcam.md'}")
 
     print(f"\n{'=' * 72}\nStarting SoftCAM\n{'=' * 72}")
-    return_code, output = run_and_archive("SoftCAM vanilla", command, softcam_dir, archive_dir / "softcam.md")
+        return_code, output = run_and_archive("SoftCAM vanilla", command, softcam_dir, archive_dir / "softcam.md")
 
     summary_path = archive_dir / "baseline_summary.md"
     with summary_path.open("w", encoding="utf-8") as summary:
