@@ -11,13 +11,14 @@ This phase does not combine the methods or change model and loss logic.
 - `scripts/`: APTOS and ICH launchers.
 - `configs/`: experiment configuration area.
 - `src/`: project-owned shared code area.
-- `results/`: local run output (ignored by Git).
+- `results/`: training output (ignored by Git).
 - `reports/`: baseline comparison report area.
 - `docs/`: project notes and integration questions.
 
 ## APTOS data
 
-Download the APTOS 2019 Blindness Detection competition files from Kaggle and
+Download the [APTOS 2019 Blindness Detection competition
+files](https://www.kaggle.com/competitions/aptos2019-blindness-detection) and
 extract them so the data root contains:
 
 ```text
@@ -28,31 +29,27 @@ extract them so the data root contains:
   test_images/
 ```
 
-Point `MICCAI_DATA_ROOT` at that directory or supply `--data-dir` to a runner.
+In Kaggle, attach the competition dataset as a notebook input and pass its path
+with `--data-dir`. The launcher also accepts `MICCAI_DATA_ROOT`.
 The current trainers form their validation split from the labeled `train.csv`;
 the competition `test.csv` has no labels and is not used for validation metrics.
 
-PowerShell:
-
-```powershell
-$env:MICCAI_DATA_ROOT = 'D:\data\aptos'
-```
-
-Bash:
-
-```bash
-export MICCAI_DATA_ROOT=/data/aptos
-```
-
 ## Run the APTOS baselines
 
-From the repository root, with the required Python environment active:
+From the repository root in a Kaggle notebook with the APTOS competition data
+attached:
 
 ```bash
 python scripts/run_softcam_baseline.py
 python scripts/run_unet_baseline.py --pooling lse --consistency off
 python scripts/run_aptos_baseline.py
 ```
+
+Add `--smoke` to either individual APTOS launcher or the combined launcher to
+use its small-subset sanity mode. The default settings are in
+`configs/softcam_aptos.yaml`, `configs/segrdnet_aptos.yaml`, and
+`configs/aptos_combined.yaml`; pass `--config <path>` to select another config.
+Explicit command-line options override config values.
 
 Each runner accepts `--data-dir` and `--output`. By default, each run gets a
 timestamped folder under `results/` containing `config.json`, `metrics.json`,
@@ -72,26 +69,45 @@ This is a separate experiment, not an APTOS grading baseline. Set
 `MICCAI_RSNA_ICH_DATA_ROOT` or pass `--data-dir`, then run
 `python scripts/run_unet_ich_baseline.py`. Its metadata and image layout are
 specific to the local RSNA preparation and must be supplied explicitly.
+See `docs/data_setup.md` for the expected files and preprocessing caveat.
 
-## Environment
+## Kaggle notebook environment
 
-Python 3.10 is the intended interpreter. Install the CPU build for local setup
-checks:
-
-```bash
-python -m pip install -r requirements-cpu.txt
-```
-
-For CUDA 11.8, use `python -m pip install -r requirements.txt`. Both manifests
-use shared pins in `requirements-common.txt`. These pins have not yet been
-installed or validated in a fresh environment; do not treat them as tested
-until verification is complete. The original SoftCAM requirements remain in
+Kaggle notebooks are the project's execution and verification environment.
+Attach the APTOS competition data as a notebook input and use the Kaggle GPU
+runtime for training. The root `requirements.txt` pins PyTorch 2.0.0 with
+CUDA 11.8; that manifest has not been validated against the current Kaggle
+runtime. The previous archived runs used Kaggle's preinstalled environment.
+The original SoftCAM requirements remain in
 `third_party/softcam/requirements.txt`.
 
 ## Results and research status
 
-No paper metric is filled in by this README. Result tables must use values from
-actual runs or traceable existing logs, and leave unrun values blank. APTOS
-trainers currently expose classification metrics; requested explanation
-faithfulness and top-k metrics need explicit evaluation code and data. See
-`docs/` for follow-up protocol and integration notes.
+The comparison report contains paper-reported values transcribed from the
+provided paper PDFs. It keeps paper protocol results separate from APTOS
+validation runs: SoftCAM's paper uses the 2015 Kaggle DR dataset, while Chen
+and Kuo report AUROC on RSNA ICH and Dice on BHSD. The current APTOS launchers
+cannot be compared directly to those paper protocols. Matching reproduction
+fields remain blank. See `docs/data_setup.md` for data and preprocessing gaps.
+
+The APTOS trainers currently expose classification metrics; top-k localization,
+faithfulness, and BHSD subtype Dice still need evaluation code and required
+annotations. `reports/prior_aptos_runs.json` contains a summary of two runs from
+the external artifacts folder. Their full logs remain outside this repository,
+so a fresh clone can see the recorded values but not inspect the full logs
+unless that archive is shared separately.
+
+After runs, build the comparison table with:
+
+```bash
+python scripts/build_baseline_report.py
+```
+
+The editable paper inputs are in `reports/paper_metrics.json`; every reported
+value includes its dataset, protocol, source, and table. Reproduction values
+are read from `results/**/metrics.json` only when `comparison_task` matches the
+paper task. The report flags a gap against seed variance only when at least two
+distinct seeds provide that same metric.
+
+See `docs/verification_status.md` for checks already run and the Kaggle smoke
+run still needed for the current launcher changes.

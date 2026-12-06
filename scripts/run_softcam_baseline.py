@@ -24,7 +24,7 @@ import argparse
 import sys
 from datetime import datetime
 from pathlib import Path
-from _run_artifacts import prepare_run, write_metrics
+from _run_artifacts import apply_yaml_defaults, prepare_run, write_metrics
 
 try:
     import torch
@@ -35,6 +35,8 @@ except ImportError as exc:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--config", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "configs" / "softcam_aptos.yaml")
     parser.add_argument("--data-dir", type=Path, default=os.environ.get("MICCAI_DATA_ROOT"))
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=32, help="Target effective global batch size")
@@ -43,6 +45,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--softcam-network", default="resnet50")
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--smoke", action="store_true", help="Pass the trainer's small-subset sanity mode")
     # wandb / resume pass-through
     parser.add_argument("--wandb", action="store_true", help="Forward wandb logging to the trainer")
     parser.add_argument("--wandb-project", default="MICCAI", type=str)
@@ -50,6 +53,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wandb-run-name", default=None, type=str)
     parser.add_argument("--resume", default=None, type=str,
                         help="Resume the trainer from checkpoint.pt: file path or its directory")
+    apply_yaml_defaults(parser)
     return parser.parse_args()
 
 
@@ -124,6 +128,8 @@ def main() -> int:
     run_dir = output_root / f"softcam_{run_id}"
     log_path = prepare_run(run_dir, {
         "model": "SoftCAM",
+        "comparison_task": "aptos_validation",
+        "config": args.config,
         "dataset": "APTOS 2019",
         "data_dir": data_dir,
         "epochs": args.epochs,
@@ -147,6 +153,8 @@ def main() -> int:
         "--batch-size", str(softcam_batch_size),
         "--output", str(run_dir),
     ]
+    if args.smoke:
+        command.append("--smoke")
     if args.resume:
         command.extend(["--resume", args.resume])
     if args.wandb:

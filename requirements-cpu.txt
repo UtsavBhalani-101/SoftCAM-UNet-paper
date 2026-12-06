@@ -1,6 +1,0 @@
-# CPU build for setup checks and small correctness runs.
-# This manifest is pinned but has not yet been installed or validated here.
---extra-index-url https://download.pytorch.org/whl/cpu
--r requirements-common.txt
-torch==2.0.0+cpu
-torchvision==0.15.1+cpu

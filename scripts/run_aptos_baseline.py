@@ -22,7 +22,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from _run_artifacts import prepare_run, write_metrics
+from _run_artifacts import apply_yaml_defaults, prepare_run, write_metrics
 
 try:
     import torch
@@ -33,6 +33,8 @@ except ImportError as exc:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--config", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "configs" / "aptos_combined.yaml")
     parser.add_argument("--data-dir", type=Path, default=os.environ.get("MICCAI_DATA_ROOT"))
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=32, help="Target effective global batch size")
@@ -40,7 +42,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--img-size", type=int, default=512)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--softcam-network", default="resnet50")
+    parser.add_argument("--pooling", default="avg", choices=["lse", "avg"])
+    parser.add_argument("--consistency", default="off", choices=["on", "off"])
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--smoke", action="store_true", help="Pass both trainers' small-subset sanity mode")
+    apply_yaml_defaults(parser)
     return parser.parse_args()
 
 
@@ -120,18 +126,24 @@ def main() -> int:
     softcam_dir = group_dir / "softcam"
     unet_dir = group_dir / "segrdnet"
     softcam_log = prepare_run(softcam_dir, {
-        "model": "SoftCAM", "dataset": "APTOS 2019", "data_dir": data_dir,
+        "model": "SoftCAM", "comparison_task": "aptos_validation",
+        "dataset": "APTOS 2019", "data_dir": data_dir,
+        "config": args.config,
         "epochs": args.epochs, "batch_size_target": args.batch_size,
         "batch_size_passed_to_trainer": softcam_batch_size,
         "workers": args.workers, "image_size": args.img_size, "seed": args.seed,
         "network": args.softcam_network,
         "map_regularization": "disabled by APTOS trainer",
+        "smoke": args.smoke,
     })
     unet_log = prepare_run(unet_dir, {
-        "model": "SegRDNet", "dataset": "APTOS 2019", "data_dir": data_dir,
+        "model": "SegRDNet", "comparison_task": "aptos_validation",
+        "dataset": "APTOS 2019", "data_dir": data_dir,
         "epochs": args.epochs, "batch_size_target": args.batch_size,
         "workers": args.workers, "image_size": args.img_size, "seed": args.seed,
-        "pooling": "avg", "consistency": "off", "softcam_decoder0": False,
+        "config": args.config,
+        "pooling": args.pooling, "consistency": args.consistency, "softcam_decoder0": False,
+        "smoke": args.smoke,
     })
     softcam_output = str(softcam_dir)
     unet_output = str(unet_dir)
@@ -142,6 +154,8 @@ def main() -> int:
         "--workers", str(args.workers),
         "--img-size", str(args.img_size),
         "--seed", str(args.seed),
+        "--pooling", args.pooling,
+        "--consistency", args.consistency,
     ]
     softcam_command = [
         sys.executable, "-m", "train_aptos",
@@ -156,6 +170,9 @@ def main() -> int:
         "--batch-size", str(args.batch_size),
         "--output", unet_output,
     ]
+    if args.smoke:
+        softcam_command.append("--smoke")
+        unet_command.append("--smoke")
 
     print("Baseline settings:")
     print("  SoftCAM activation-map L1/L2 penalty: disabled by its APTOS trainer")
@@ -171,6 +188,26 @@ def main() -> int:
     ):
         print(f"\n{'=' * 72}\nStarting {label}\n{'=' * 72}")
         return_code, output = run_and_archive(label, command, cwd, log_path)
+        if model == "SegRDNet" and return_code == 0:
+            figure_log = unet_dir / "logs" / "figures.md"
+            figure_command = [
+                sys.executable, "-m", "train_scripts.visualize_explanations",
+                "--lse-checkpoint", str(unet_dir / "best_model.pth"),
+                "--primary-pooling", args.pooling,
+                "--data-dir", str(data_dir),
+                "--img-size", str(args.img_size),
+                "--num-images", "4",
+                "--mode", "maps",
+                "--out-dir", str(unet_dir / "figures"),
+            ]
+            figures_code, figures_output = run_and_archive(
+                "SegRDNet sample evidence maps", figure_command,
+                unet_script.parent.parent,
+                figure_log
+            )
+            output += "\n" + figures_output
+            if figures_code != 0:
+                return_code = figures_code
         run_dir = log_path.parent.parent
         write_metrics(run_dir, model, return_code, output)
         results.append((label, return_code, extract_best_qwk(output), log_path))

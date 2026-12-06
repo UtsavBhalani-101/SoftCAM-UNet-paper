@@ -1,0 +1,12 @@
+# The combined launcher preserves its earlier SegRDNet AVG-pooling default.
+# data_dir is intentionally omitted so MICCAI_DATA_ROOT can supply it.
+epochs: 20
+batch_size: 32
+workers: 4
+img_size: 512
+seed: 42
+softcam_network: resnet50
+pooling: avg
+consistency: off
+output: null
+smoke: false

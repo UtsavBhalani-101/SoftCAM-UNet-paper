@@ -20,9 +20,15 @@ loss, or training objective was changed as part of the repository cleanup.
 - Output paths now point to project run folders; launchers write config and
   metric JSON files and move SoftCAM heatmaps under `figures/`. The trainers'
   save-path helpers now use the caller-provided run directory directly.
-- Added separate CPU and CUDA 11.8 dependency manifests. These are candidate
-  pins and have not been installed or tested; the upstream SoftCAM lock file
-  itself was not modified.
+- The SegRDNet APTOS launchers now invoke the vendored evidence-map visualizer
+  after a successful training run and save four sample visualizations under
+  `figures/`; its command output is stored in `logs/figures.md`. The visualizer
+  no longer appends the vendored root to `sys.path`; module execution resolves
+  its existing `models` package from the repository root. This is an inference
+  and import-path change only; it does not alter model or loss behavior.
+- Added a CUDA 11.8 dependency manifest with shared candidate pins. It has not
+  been installed or tested; the upstream SoftCAM lock file itself was not
+  modified.
 
 These path/import changes have not yet been validated by training runs. They
 should be checked in the later smoke-verification step.

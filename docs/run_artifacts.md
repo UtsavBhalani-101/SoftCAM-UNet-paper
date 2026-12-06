@@ -8,9 +8,10 @@ output root) with:
   and exit status. Values remain `null` when absent from trainer output;
   `paper_reported` starts empty.
 - `logs/train.md`: timestamp, command, and complete combined stdout/stderr.
-- `figures/`: generated SoftCAM heatmaps are moved here after training. The
-  current SegRDNet APTOS trainer does not generate figures, so its directory
-  remains empty unless a separate explanation command is run.
+- `figures/`: SoftCAM heatmaps are moved here after training; the SegRDNet
+  launcher runs the author's evidence-map visualizer on four labeled samples
+  after a successful training run. Its visualization command is also recorded
+  in `logs/figures.md`.
 - Trainer-owned checkpoints, TensorBoard event files, and CSV summaries may
   also be written at the run root.
 
@@ -20,10 +21,9 @@ such directory for each model and a group summary. Metrics parsed from the
 are not test-set results. Faithfulness and top-k precision are not currently
 emitted by either APTOS trainer and therefore are not populated here.
 
-## Environment status
+## Kaggle environment status
 
-`requirements.txt` selects CUDA 11.8 wheels; `requirements-cpu.txt` selects
-CPU wheels. Both share pinned dependencies in `requirements-common.txt`.
-These are candidate pins based on current repository imports and the SoftCAM
-PyTorch versions. They have not been installed or smoke-tested; record that
-verification separately before calling the environment tested.
+Kaggle notebooks are the execution target. `requirements.txt` selects PyTorch
+2.0.0 with CUDA 11.8 and shared pins from `requirements-common.txt`; this
+manifest has not been validated against the current Kaggle runtime. Previous
+archived runs used the Kaggle-provided environment.

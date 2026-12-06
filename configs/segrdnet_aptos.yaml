@@ -1,0 +1,11 @@
+# Project launcher defaults; data_dir is intentionally omitted so the
+# MICCAI_DATA_ROOT environment variable can supply it.
+epochs: 20
+batch_size: 32
+workers: 4
+img_size: 512
+pooling: lse
+consistency: off
+seed: 42
+output: null
+smoke: false

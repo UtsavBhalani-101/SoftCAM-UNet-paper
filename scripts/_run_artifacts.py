@@ -8,6 +8,21 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import yaml
+
+
+def apply_yaml_defaults(parser: Any) -> None:
+    """Load --config defaults, leaving explicit CLI options higher priority."""
+    probe, _ = parser.parse_known_args()
+    config_path = Path(probe.config)
+    try:
+        values = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        parser.error(f"Cannot read config {config_path}: {exc}")
+    if not isinstance(values, dict):
+        parser.error(f"Config must contain a YAML mapping: {config_path}")
+    parser.set_defaults(**values)
+
 
 def prepare_run(run_dir: Path, config: dict[str, Any]) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)

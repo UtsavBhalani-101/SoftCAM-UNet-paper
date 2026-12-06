@@ -17,9 +17,11 @@ stage.
 
 ## Existing artifacts
 
-The user reports that previous logs, outputs, papers, and deliverables have
-already been moved outside this working repository. Those locations are not
-known here, and this pass does not move or modify those external files. At the
-time of this inventory, the project root contains no `logs/`, `deliverables/`,
-`extras/`, `papers/`, or data folders to archive. The code folders and their
-source/example assets remain in place.
+Previous logs, outputs, papers, and deliverables are in
+`D:\MICCAI paper artifacts`. That directory was inspected read-only; no
+external artifacts were moved or edited. It currently contains paper PDFs,
+APTOS/ICH experiment logs, preparation notes and manifests, and other
+deliverables. The project root contains no `logs/`, `deliverables/`, `extras/`,
+`papers/`, or data folders to archive. Full prior logs and input datasets stay
+outside the repository; the report includes a small, labeled summary of two
+APTOS runs in `reports/prior_aptos_runs.json`.

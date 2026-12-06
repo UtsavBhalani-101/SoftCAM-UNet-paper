@@ -1,0 +1,30 @@
+{
+  "runs": [
+    {
+      "model": "SoftCAM",
+      "dataset": "APTOS 2019",
+      "seed": 42,
+      "run_date": "2026-11-24",
+      "metrics": {
+        "qwk": 0.9188,
+        "accuracy": 0.8431,
+        "macro_auc": 0.9545
+      },
+      "source": "D:\\MICCAI paper artifacts\\logs\\baseline_softcam.md",
+      "notes": "Existing 20-epoch, ResNet-50 validation run; final metrics transcribed from its FINAL line."
+    },
+    {
+      "model": "SegRDNet",
+      "dataset": "APTOS 2019",
+      "seed": 42,
+      "run_date": "2026-11-24",
+      "metrics": {
+        "qwk": 0.9321,
+        "accuracy": 0.8622,
+        "macro_auc": 0.9554
+      },
+      "source": "D:\\MICCAI paper artifacts\\logs\\baseline_unet.md",
+      "notes": "Existing 20-epoch, two-GPU validation run with the SoftCAM decoder-0 head disabled; final metrics transcribed from its FINAL line."
+    }
+  ]
+}

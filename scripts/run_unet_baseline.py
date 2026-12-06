@@ -8,8 +8,8 @@ nn.DataParallel would race on the hook target. Pass --no-multi-gpu to keep a
 single-GPU run. The trainer caps the per-step batch size and compensates with
 gradient accumulation, so the target effective batch size is forwarded as-is.
 Each epoch prints a compact summary (loss, eval metrics, val QWK/AUC, recall
-by grade, predicted counts, per-epoch confusion matrix), a rolling resumable
-checkpoint.pt, and the full settings incl. the seed are printed at startup.
+by grade, predicted counts, per-epoch confusion matrix). The launcher disables
+the rolling checkpoint but keeps the best model; settings are printed at startup.
 
 Run from the project root (or pass --project-root). Set MICCAI_DATA_ROOT or
 pass --data-dir.
@@ -25,7 +25,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from _run_artifacts import prepare_run, write_metrics
+from _run_artifacts import apply_yaml_defaults, prepare_run, write_metrics
 
 try:
     import torch
@@ -36,6 +36,8 @@ except ImportError as exc:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--config", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "configs" / "segrdnet_aptos.yaml")
     parser.add_argument("--data-dir", type=Path, default=os.environ.get("MICCAI_DATA_ROOT"))
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=32, help="Target effective batch size (grad accumulation)")
@@ -62,6 +64,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wandb-run-name", default=None, type=str)
     parser.add_argument("--resume", default=None, type=str,
                         help="Resume the trainer from checkpoint.pt: file path or its directory")
+    apply_yaml_defaults(parser)
     return parser.parse_args()
 
 
@@ -137,6 +140,8 @@ def main() -> int:
     run_dir = output_root / f"segrdnet_{run_id}"
     log_path = prepare_run(run_dir, {
         "model": "SegRDNet",
+        "comparison_task": "aptos_validation",
+        "config": args.config,
         "dataset": "APTOS 2019",
         "data_dir": data_dir,
         "epochs": args.epochs,
@@ -210,6 +215,24 @@ def main() -> int:
     return_code, output = run_and_archive(
         "SegRDNet (UNet) vanilla", command, unet_dir, log_path
     )
+    if return_code == 0:
+        figure_log = run_dir / "logs" / "figures.md"
+        figure_command = [
+            sys.executable, "-m", "train_scripts.visualize_explanations",
+            "--lse-checkpoint", str(run_dir / "best_model.pth"),
+            "--primary-pooling", args.pooling,
+            "--data-dir", str(data_dir),
+            "--img-size", str(args.img_size),
+            "--num-images", "4",
+            "--mode", "maps",
+            "--out-dir", str(run_dir / "figures"),
+        ]
+        figures_code, figures_output = run_and_archive(
+            "SegRDNet sample evidence maps", figure_command, unet_dir, figure_log
+        )
+        output += "\n" + figures_output
+        if figures_code != 0:
+            return_code = figures_code
     write_metrics(run_dir, "SegRDNet", return_code, output)
 
     summary_path = run_dir / "baseline_summary.md"

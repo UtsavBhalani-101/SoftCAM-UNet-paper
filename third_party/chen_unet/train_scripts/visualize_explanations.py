@@ -28,7 +28,6 @@ GradCAM mode needs: pip install pytorch-grad-cam
 
 import argparse
 import os
-import sys
 
 import matplotlib
 matplotlib.use('Agg')
@@ -42,8 +41,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 import torchvision.transforms as T
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from models.model_segrdnet import SegRDNet  # noqa: E402
+from models.model_segrdnet import SegRDNet
 
 try:
     from pytorch_grad_cam import GradCAM

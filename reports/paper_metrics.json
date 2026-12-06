@@ -1,0 +1,44 @@
+{
+  "tasks": [
+    {
+      "task_id": "softcam_kaggle2015_dr_multiclass_test",
+      "model": "SoftCAM",
+      "dataset": "Kaggle Diabetic Retinopathy Detection (2015), five-class grading",
+      "protocol": "ResNet-50SC test-set metrics; localization and faithfulness use the paper's Fundus evaluation protocol",
+      "source": "https://proceedings.mlr.press/v315/djoumessi26a.html",
+      "source_tables": "Table 1 (classification), Table 5 (top-30 localization precision and AUDC)",
+      "metrics": {
+        "accuracy": 0.851,
+        "macro_auc": null,
+        "kappa": 0.811,
+        "top_k_precision": 0.39,
+        "faithfulness_audc": 0.69
+      },
+      "notes": "The paper cites the 2015 Kaggle DR dataset (Dugas et al., 2015), not APTOS 2019. Table 1 reports multiclass accuracy and quadratic kappa, not AUC. Top-k is k=30; faithfulness is AUDC, where lower is better. The current seeded APTOS validation runs are a separate transfer baseline."
+    },
+    {
+      "task_id": "chen_ich_validation_bhsd_test",
+      "model": "SegRDNet",
+      "dataset": "RSNA ICH validation for AUROC; BHSD test split for heatmap Dice",
+      "protocol": "Paper model (Ours) in Table 1 and Table 2",
+      "source": "https://proceedings.mlr.press/v315/chen26a.html",
+      "source_tables": "Table 1 (validation AUROC), Table 2 (BHSD Dice)",
+      "metrics": {
+        "auroc/iph": 0.973,
+        "auroc/ivh": 0.998,
+        "auroc/sah": 0.959,
+        "auroc/sdh": 0.934,
+        "auroc/edh": 0.969,
+        "auroc/average": 0.967,
+        "dice/normal": 0.997,
+        "dice/iph": 0.551,
+        "dice/ivh": 0.387,
+        "dice/sah": 0.225,
+        "dice/sdh": 0.245,
+        "dice/edh": 0.356,
+        "dice/average": 0.460
+      },
+      "notes": "The paper's localization test set is BHSD and its classification validation set is RSNA ICH. The current APTOS launcher cannot emit these metrics; its validation results are reported separately."
+    }
+  ]
+}
