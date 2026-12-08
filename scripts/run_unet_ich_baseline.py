@@ -60,8 +60,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--img-size", type=int, default=512)
     parser.add_argument("--pooling", default="lse", choices=["lse", "avg"], type=str,
                         help="Spatial pooling of the evidence maps forwarded to the trainer")
-    parser.add_argument("--consistency", default="off", choices=["on", "off"], type=str,
-                        help="Cross-scale MSE consistency term (paper Eq. 7); deep supervision is always on")
+    parser.add_argument("--consistency", default=None, choices=["on", "off"], type=str,
+                        help="Cross-scale MSE consistency term (paper Eq. 7); deep supervision is always on. "
+                             "Unset with --paper-hparams: the paper default (on) applies")
     parser.add_argument("--paper-hparams", action="store_true",
                         help="Chen & Kuo Appendix C recipe: SGD + step scheduler, ce weight 2, "
                              "alpha 0.5/0.25/0.125, beta 0.5/0.25/0.125, consistency on")
@@ -190,11 +191,14 @@ def main() -> int:
         "--workers", str(args.workers),
         "--img-size", str(args.img_size),
         "--pooling", str(args.pooling),
-        "--consistency", str(args.consistency),
         "--seed", str(args.seed),
         "--batch-size", str(args.batch_size),
         "--output", str(output_root / "segrdnet_ich" / run_id),
     ])
+    if args.consistency is not None:
+        # Forward only an explicit choice; --paper-hparams must be able to
+        # apply the paper's consistency=on default in the trainer.
+        command.extend(["--consistency", args.consistency])
     if args.img_name_column:
         command.extend(["--img-name-column", args.img_name_column])
     if args.val_img_dir:
@@ -241,9 +245,11 @@ def main() -> int:
     print("Baseline settings:")
     print("  Model: SegRDNet (UNet) baseline, multi-label ICH (BCE + deep supervision)")
     print(f"  Pooling: {args.pooling}")
-    print(f"  Consistency MSE (Eq. 7): {args.consistency}")
+    consistency_shown = args.consistency if args.consistency is not None else (
+        "on (paper-hparams default)" if args.paper_hparams else "off (trainer default)")
+    print(f"  Consistency MSE (Eq. 7): {consistency_shown}")
     if args.paper_hparams:
-        print("  Paper hyperparameters: on (SGD, step scheduler, ce 2, alpha 0.5/0.25/0.125, beta 0.5/0.25/0.125)")
+        print("  Paper hyperparameters: on (SGD, step scheduler, alpha=ce 2 / ds 0,0.5,0.25,0.125, beta 0.5/0.25/0.125)")
     if args.encoder_checkpoint:
         print(f"  Stage-1 encoder checkpoint: {args.encoder_checkpoint}")
     print("  Epochs:", args.epochs)
@@ -276,9 +282,9 @@ def main() -> int:
         summary.write("# SegRDNet (UNet) RSNA ICH baseline\n\n")
         summary.write(f"- Seed: {args.seed}\n- Epochs: {args.epochs}\n")
         summary.write(f"- Pooling: {args.pooling}\n")
-        summary.write(f"- Consistency MSE (Eq. 7): {args.consistency}\n")
+        summary.write(f"- Consistency MSE (Eq. 7): {consistency_shown}\n")
         if args.paper_hparams:
-            summary.write("- Paper hyperparameters: on (SGD, step scheduler, ce 2, alpha 0.5/0.25/0.125, beta 0.5/0.25/0.125)\n")
+            summary.write("- Paper hyperparameters: on (SGD, step scheduler, alpha=ce 2 / ds 0,0.5,0.25,0.125, beta 0.5/0.25/0.125)\n")
         if args.optimizer:
             summary.write(f"- Optimizer: {args.optimizer}, lr {args.lr}\n")
         if args.encoder_checkpoint:
