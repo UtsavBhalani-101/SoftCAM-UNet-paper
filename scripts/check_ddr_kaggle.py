@@ -28,6 +28,7 @@ import os
 import re
 import sys
 from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 
@@ -223,11 +224,30 @@ def check_split_files(root: str, csvs: list[str], lesion_images: set[str]) -> di
                 ids = []
             overlap = len({image_stem(i) for i in ids} & lesion_images)
             evidence.append({"file": path, "rows": len(ids), "lesion_overlap": overlap})
-    # folder-based splits: dirs named train/test under the segmentation tree
-    for dirpath, dirnames, _ in os.walk(root):
+    # directory-based splits: dirs named train/test/val whose images match the
+    # lesion-annotated set; .cache copies are skipped
+    seen_dirs = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        if ".cache" in Path(dirpath).parts or ".cache" in dirpath:
+            continue
         for d in dirnames:
             if d.lower() in ("train", "test", "validation", "val"):
-                evidence.append({"directory": os.path.join(dirpath, d)})
+                full = os.path.join(dirpath, d)
+                if full in seen_dirs:
+                    continue
+                seen_dirs.add(full)
+                stems = set()
+                n_img = 0
+                for sub, _, files in os.walk(full):
+                    for f in files:
+                        if f.lower().endswith(IMAGE_EXT):
+                            n_img += 1
+                            stems.add(image_stem(f))
+                evidence.append({
+                    "directory": full,
+                    "images": n_img,
+                    "lesion_overlap": len(stems & lesion_images),
+                })
     return {"shipped_split_candidates": evidence,
             "has_split_for_757": any(e.get("lesion_overlap", 0) > 0 for e in evidence)}
 
