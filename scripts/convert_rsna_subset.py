@@ -3,7 +3,9 @@
 Protocol (Day-0 spec):
   - DICOM -> HU via RescaleSlope/Intercept.
   - Soft-tissue window: center 25, width 130 -> HU range [-40, 90].
-  - Scale to uint8 [0, 255] at native 512x512.
+  - Scale to uint8 [0, 255]. Most slices are native 512x512; off-size
+    acquisitions (e.g. 768x768 scans) are resized to 512x512 bilinear and
+    counted in the end-of-run summary.
   - Stack 3 consecutive slices by z-order (center slice in the middle
     channel); edge slices are repeated when the scan boundary is hit.
   - One RGB PNG per center slice: R = previous, G = center, B = next.
@@ -59,18 +61,28 @@ def dicom_to_uint8(ds) -> np.ndarray:
     return np.rint((win - HU_MIN) / (HU_MAX - HU_MIN) * 255.0).astype(np.uint8)
 
 
-def convert_scan(series_uid: str, slices: list[dict], dicom_dir: str, out_dir: str) -> tuple[int, float]:
+def convert_scan(series_uid: str, slices: list[dict], dicom_dir: str,
+                 out_dir: str) -> tuple[int, float, int]:
     import pydicom
 
     n = len(slices)
     planes: list[np.ndarray] = []
+    resized = 0
     for r in slices:
         dcm_path = os.path.join(dicom_dir, f"{r['image_id']}.dcm")
         ds = pydicom.dcmread(dcm_path)
         arr = dicom_to_uint8(ds)
         if arr.shape != TARGET_SIZE:
-            raise ValueError(f"{r['image_id']}: unexpected shape {arr.shape}")
+            from PIL import Image
+
+            arr = np.asarray(Image.fromarray(arr).resize(
+                (TARGET_SIZE[1], TARGET_SIZE[0]), Image.BILINEAR))
+            resized += 1
         planes.append(arr)
+    if resized:
+        print(f"  {series_uid}: resized {resized}/{n} slices "
+              f"from non-{TARGET_SIZE[0]}x{TARGET_SIZE[1]} to "
+              f"{TARGET_SIZE[0]}x{TARGET_SIZE[1]}", flush=True)
 
     written = 0
     bytes_written = 0
@@ -93,7 +105,7 @@ def convert_scan(series_uid: str, slices: list[dict], dicom_dir: str, out_dir: s
             Image.fromarray(rgb).save(out_path)
         written += 1
         bytes_written += os.path.getsize(out_path)
-    return written, bytes_written / 1e9
+    return written, bytes_written / 1e9, resized
 
 
 def main() -> None:
@@ -132,11 +144,16 @@ def main() -> None:
 
     t0 = time.time()
     gb_total = 0.0
+    n_resized = 0
+    n_scans_resized = 0
     for k, s in enumerate(names):
         if s in done:
             continue
-        n, gb = convert_scan(s, scans[s], args.dicom_dir, args.out_dir)
+        n, gb, r = convert_scan(s, scans[s], args.dicom_dir, args.out_dir)
         gb_total += gb
+        if r:
+            n_resized += r
+            n_scans_resized += 1
         with open(done_path, "a", encoding="utf-8") as f:
             f.write(s + "\n")
         if (k + 1) % 20 == 0 or k == len(names) - 1:
@@ -146,6 +163,10 @@ def main() -> None:
             if args.pilot_scans:
                 est = gb_total / (k + 1) * len(load_split(args.split_csv))
                 print(f"projected FULL-run output size: ~{est:.1f} GB", flush=True)
+
+    if n_resized:
+        print(f"summary: resized {n_resized} slices across {n_scans_resized} scans "
+              f"to {TARGET_SIZE[0]}x{TARGET_SIZE[1]}", flush=True)
 
 
 if __name__ == "__main__":
