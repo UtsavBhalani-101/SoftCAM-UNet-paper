@@ -822,13 +822,13 @@ def load_checkpoint(path, model, optimizer, scheduler, device):
 # MAIN
 # =============================================================================
 def parse_weight_list(raw: str, count: int, name: str) -> tuple:
-    """Parse a comma-separated positive weight tuple (deep supervision / MSE)."""
+    """Parse a comma-separated non-negative weight tuple (deep supervision / MSE)."""
     try:
         values = tuple(float(v) for v in raw.split(',') if v.strip())
     except ValueError as exc:
         raise SystemExit(f'--{name} must be comma-separated numbers, got {raw!r}') from exc
-    if len(values) != count or any(v <= 0 for v in values):
-        raise SystemExit(f'--{name} needs {count} positive weights, got {values}')
+    if len(values) != count or any(v < 0 for v in values):
+        raise SystemExit(f'--{name} needs {count} non-negative weights, got {values}')
     return values
 
 
@@ -906,7 +906,8 @@ def parse_args():
     parser.add_argument('--ce-weight', default=1.0, type=float,
                         help='Weight of the main BCE on the final decoder output')
     parser.add_argument('--ds-alpha', default='0.5,0.25,0.125,0.0625', type=str,
-                        help='Deep-supervision weights for l_out_3,l_out_2,l_out_1,l_out_0 (alpha, 4 values)')
+                        help='Deep-supervision weights for l_out_3,l_out_2,l_out_1,l_out_0 '
+                             '(alpha, 4 values; 0 disables a scale term)')
     parser.add_argument('--mse-beta', default='0.5,0.25,0.125', type=str,
                         help='Cross-scale MSE consistency weights (beta, 3 values)')
     parser.add_argument('--paper-hparams', action='store_true',
@@ -955,7 +956,10 @@ def parse_args():
             '--optimizer': ('optimizer', 'sgd'),
             '--scheduler': ('scheduler', 'step'),
             '--ce-weight': ('ce_weight', 2.0),
-            '--ds-alpha': ('ds_alpha', '0.5,0.25,0.125'),
+            # alpha = (2, 0.5, 0.25, 0.125) on (l_out_3, l_out_2, l_out_1, l_out_0):
+            # the final scale's alpha is the --ce-weight term, so its deep-
+            # supervision entry is 0 to avoid double-counting it.
+            '--ds-alpha': ('ds_alpha', '0,0.5,0.25,0.125'),
             '--mse-beta': ('mse_beta', '0.5,0.25,0.125'),
             '--consistency': ('consistency', 'on'),
         }
