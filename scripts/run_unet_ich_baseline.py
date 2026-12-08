@@ -39,6 +39,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--metadata-file", default="sample_95k.parquet",
                         help="Metadata table (parquet or csv) inside --data-dir")
     parser.add_argument("--img-dir", default="images")
+    parser.add_argument("--val-img-dir", default=None,
+                        help="Image folder for the validation split (default: same as --img-dir)")
     parser.add_argument("--label-columns", default="epidural,intraparenchymal,intraventricular,subarachnoid,subdural,any",
                         help="Comma-separated 0/1 label columns, in model output order")
     parser.add_argument("--img-id-column", default="image_id")
@@ -195,6 +197,8 @@ def main() -> int:
     ])
     if args.img_name_column:
         command.extend(["--img-name-column", args.img_name_column])
+    if args.val_img_dir:
+        command.extend(["--val-img-dir", args.val_img_dir])
     if args.paper_hparams:
         command.append("--paper-hparams")
     if args.optimizer:

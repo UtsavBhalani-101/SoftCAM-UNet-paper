@@ -571,6 +571,7 @@ class Config:
         self.data_dir = args.data_dir
         self.metadata_file = args.metadata_file
         self.img_dir = args.img_dir
+        self.val_img_dir = args.val_img_dir or args.img_dir
         self.img_id_column = args.img_id_column
         self.img_name_column = args.img_name_column
         self.img_ext = args.img_ext
@@ -840,6 +841,8 @@ def parse_args():
     parser.add_argument('--metadata-file', default='sample_95k.parquet', type=str,
                         help='Metadata table (parquet or csv), one row per image')
     parser.add_argument('--img-dir', default='images', type=str)
+    parser.add_argument('--val-img-dir', default=None, type=str,
+                        help='Image folder for the validation split (default: same as --img-dir)')
     parser.add_argument('--img-id-column', default='image_id', type=str,
                         help='Column holding the image id (filename stem)')
     parser.add_argument('--img-name-column', default=None, type=str,
@@ -1059,8 +1062,8 @@ def load_and_split_data(args, cfg):
         img_root = os.path.join(cfg.data_dir, cfg.img_dir)
         train_df = filter_missing_images(train_df, img_root, cfg.img_id_column,
                                          cfg.img_name_column, cfg.img_ext)
-        val_df = filter_missing_images(val_df, img_root, cfg.img_id_column,
-                                       cfg.img_name_column, cfg.img_ext)
+        val_df = filter_missing_images(val_df, os.path.join(cfg.data_dir, cfg.val_img_dir),
+                                       cfg.img_id_column, cfg.img_name_column, cfg.img_ext)
 
     report_label_composition(train_df, cfg.label_columns, 'train')
     report_label_composition(val_df, cfg.label_columns, 'val')
@@ -1193,7 +1196,8 @@ def main():
         img_ext=cfg.img_ext,
     )
     train_dataset = ICHDataset(train_df, img_dir, transform=train_transform, **dataset_kwargs)
-    val_dataset = ICHDataset(val_df, img_dir, transform=val_transform, **dataset_kwargs)
+    val_dataset = ICHDataset(val_df, os.path.join(cfg.data_dir, cfg.val_img_dir),
+                             transform=val_transform, **dataset_kwargs)
     print(f'Train samples: {len(train_dataset)}, Val samples: {len(val_dataset)}')
 
     # Shard the split across ranks when running DDP
