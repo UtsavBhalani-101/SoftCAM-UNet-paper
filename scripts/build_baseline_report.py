@@ -56,7 +56,7 @@ def values_for(runs: list[dict[str, Any]], task_id: str, model: str, metric: str
         if metric.startswith("auroc/"):
             value = nested(metrics, ["validation", "auroc_per_subtype", metric.split("/", 1)[1]])
         elif metric.startswith("dice/"):
-            value = nested(metrics, ["validation", "dice_per_subtype", metric.split("/", 1)[1]])
+            value = nested(metrics, ["test", "dice_per_subtype", metric.split("/", 1)[1]])
         elif metric == "kappa":
             # The SoftCAM paper reports quadratic Cohen's kappa for the
             # multiclass DR task; the APTOS trainer calls the same statistic QWK.

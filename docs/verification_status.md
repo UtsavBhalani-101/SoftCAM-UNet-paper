@@ -36,26 +36,36 @@
 
 ## Not verified or not implemented
 
-- No Kaggle smoke run was performed against the current launcher changes.
-  Attach APTOS as a Kaggle notebook input and run the documented launchers with
-  `--smoke`; inspect the generated config, metrics, logs, checkpoints, and
-  figures. Prior archived Kaggle runs predate this refactor and do not verify
-  these artifact-writing changes.
+- Kaggle smoke and full runs were subsequently completed on the cleanup branch.
+  APTOS SoftCAM and SegRDNet smoke and full artifacts are in
+  `results/miccai-results/`; RSNA ICH smoke and full logs and checkpoints are
+  in `results2/miccai-results/`. The full APTOS metrics and the RSNA ICH
+  validation metrics are summarized in `docs/EXPERIMENTAL_CONTEXT.md`.
 - The root CUDA 11.8/PyTorch 2.0.0 manifest has not been validated against the
   current Kaggle runtime. The earlier runs used Kaggle's preinstalled
   environment; a new local environment is not part of this project's workflow.
-- The APTOS smoke option invokes the trainers' existing smoke mode (up to 200
-  training images and two epochs). No end-to-end training smoke run has been
-  performed.
+- The APTOS smoke option used the trainer's smoke mode (up to 200 training
+  images and two epochs). These checks complete the training and output path;
+  their metrics are setup checks rather than model performance results.
 - The paper SoftCAM fundus run uses the Kaggle DR Detection 2015 dataset and
   circle-fit cropping. Current launchers target APTOS 2019 and do not implement
   that preprocessing or the paper's patient-separated test protocol.
-- The Chen & Kuo ICH classifier launcher emits classification AUROC only. The
-  paper's BHSD test-mask preprocessing/evaluation and subtype Dice output are
-  not implemented. BHSD masks were not found in the external artifacts list.
-- The current APTOS `metrics.json` serializer does not parse Cohen's kappa
-  separately or per-subtype AUROC/Dice from trainer output. Explanation metrics
-  (top-k, AUDC faithfulness) also need evaluation code and annotations.
+- The Chen & Kuo ICH classifier launcher emits classification metrics. A
+  separate BHSD preparation script and Dice evaluator are implemented at
+  `scripts/prepare_bhsd_png.py` and `scripts/evaluate_bhsd_dice.py`. They have
+  not been run. The BHSD archive was located outside the repository at
+  `D:\MICCAI paper artifacts\datasets\label_192`; its 192 paired volumes were
+  inspected, but preprocessing and Dice evaluation remain pending. The
+  evaluator maps checkpoint channels by explicit `--label-columns` (trainer
+  order, `any` last), restricts scoring to the official BHSD test split when
+  given `--test-split-file dataset.json`, and refuses automatic calibration
+  when a subtype has fewer than 10 RSNA validation positives. Its Dice is an
+  FC3-evidence-map result; the upstream demo instead generates Grad-CAM
+  heatmaps through `lse3.check`.
+- The APTOS `metrics.json` serializer does not parse Cohen's kappa separately
+  or per-subtype AUROC from trainer output. Explanation metrics (top-k, AUDC
+  faithfulness) still need evaluation code and annotations. BHSD Dice is
+  handled by the separate evaluator above, not by an APTOS trainer.
 - The current changes are uncommitted, so they cannot yet be cloned into a
   Kaggle notebook for branch-level verification.
 
@@ -64,7 +74,7 @@
 Obtain the Kaggle DR Detection 2015 images and labels, its paper split
 information and clinician annotations; implement and validate the stated
 circle-fit preprocessing. For Chen & Kuo, prepare RSNA ICH using the paper's
-window and slice-stack rules and obtain the cited BHSD CT/mask release. Then
-add paper-task metrics to the run artifacts and run each matching protocol.
-The report deliberately leaves the corresponding reproduced and delta cells
-blank until those steps are complete.
+window and slice-stack rules, prepare the located BHSD CT/mask release, and
+run the Dice evaluator with the selected checkpoint. The report
+deliberately leaves reproduced and delta cells blank until those steps are
+complete.

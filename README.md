@@ -90,9 +90,19 @@ and Kuo report AUROC on RSNA ICH and Dice on BHSD. The current APTOS launchers
 cannot be compared directly to those paper protocols. Matching reproduction
 fields remain blank. See `docs/data_setup.md` for data and preprocessing gaps.
 
-The APTOS trainers currently expose classification metrics; top-k localization,
-faithfulness, and BHSD subtype Dice still need evaluation code and required
-annotations. `reports/prior_aptos_runs.json` contains a summary of two runs from
+BHSD Dice is a post-training evaluation. Convert the paired BHSD NIfTI images
+and masks with `scripts/prepare_bhsd_png.py`, then run
+`scripts/evaluate_bhsd_dice.py` with the trained SegRDNet checkpoint. This
+produces a separate run folder with per-subtype Dice and pixel counts; it does
+not retrain the model. The BHSD archive is stored outside this checkout and
+has not yet been prepared or evaluated. See `docs/data_setup.md` for its
+layout, label IDs, and commands.
+
+The APTOS trainers currently expose classification metrics; top-k localization
+and faithfulness still need evaluation code and annotations. BHSD subtype Dice
+has a separate evaluator; the available BHSD masks still need preprocessing
+and evaluation.
+`reports/prior_aptos_runs.json` contains a summary of two runs from
 the external artifacts folder. Their full logs remain outside this repository,
 so a fresh clone can see the recorded values but not inspect the full logs
 unless that archive is shared separately.
@@ -109,5 +119,7 @@ are read from `results/**/metrics.json` only when `comparison_task` matches the
 paper task. The report flags a gap against seed variance only when at least two
 distinct seeds provide that same metric.
 
-See `docs/verification_status.md` for checks already run and the Kaggle smoke
-run still needed for the current launcher changes.
+See `docs/EXPERIMENTAL_CONTEXT.md` for the project motivation, completed run
+results, comparisons, and future directions. See `docs/verification_status.md`
+for current verification status; BHSD preparation and Dice evaluation remain
+pending.

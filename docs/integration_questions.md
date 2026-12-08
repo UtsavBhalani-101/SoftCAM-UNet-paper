@@ -39,8 +39,10 @@ implemented here.
   requires the paper's patch-occlusion protocol. Neither should be inferred
   from visually attractive heatmaps.
 - Chen & Kuo's Dice endpoint requires BHSD subtype masks and the paper's
-  case-selection rule. The current ICH classification runner cannot produce
-  it.
+  heatmap thresholds. The post-training evaluator is in
+  `scripts/evaluate_bhsd_dice.py`; it is not part of the ICH classification
+  trainer. Verify mask label IDs because the official `dataset.json` and the
+  older Chen loader swap IVH/SDH IDs.
 - Report task, dataset split, seed, pooling, coefficients, and checkpoint
   selection rule alongside every metric. Keep paper test metrics separate
   from APTOS validation metrics.

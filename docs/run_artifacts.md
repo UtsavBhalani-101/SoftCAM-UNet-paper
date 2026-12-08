@@ -21,6 +21,25 @@ such directory for each model and a group summary. Metrics parsed from the
 are not test-set results. Faithfulness and top-k precision are not currently
 emitted by either APTOS trainer and therefore are not populated here.
 
+## BHSD Dice evaluation
+
+Prepare source BHSD NIfTI volumes with `scripts/prepare_bhsd_png.py`, then run
+`scripts/evaluate_bhsd_dice.py` with a SegRDNet checkpoint, paired BHSD
+image/mask PNG folders, and RSNA validation data for class-threshold
+calibration. The evaluator creates a separate run directory with:
+
+- `config.json`: checkpoint, BHSD paths, class and mask thresholds, and the
+  threshold-calibration split.
+- `metrics.json`: `test.dice_per_subtype`, global pixel counts, and slice count.
+- `evaluation_summary.md`: a readable per-class Dice table.
+- `test_manifest.csv`: exact BHSD case/slice image-mask pairs evaluated.
+
+The report builder reads these Dice metrics when their config has
+`comparison_task: chen_ich_validation_bhsd_test`. Dice is not produced by the
+RSNA classification trainer. See `docs/data_setup.md` for BHSD preparation and
+the evaluator command. The BHSD archive is located outside the repo, but no
+Dice run is recorded until it is prepared and evaluated.
+
 ## Kaggle environment status
 
 Kaggle notebooks are the execution target. `requirements.txt` selects PyTorch

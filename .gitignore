@@ -27,8 +27,11 @@ desktop.ini
 # Data, model weights, and generated runs
 data/
 results/
+results2/
 checkpoints/
 third_party/chen_unet/experiments_segrd_segmentation_out/
+docs/
+reports/
 *.pth
 *.pt
 *.ckpt
