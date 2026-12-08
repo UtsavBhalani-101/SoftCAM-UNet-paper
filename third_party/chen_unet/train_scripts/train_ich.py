@@ -288,15 +288,15 @@ def train_one_epoch(epoch, model, loader, optimizer, loss_fn, cfg, device,
 
         with amp_autocast():
             # Paper stage-2 objective (train_scripts/train_stage_2.py),
-            # BCE variant: BCE on the final logits plus deep supervision on
-            # all four decoder scales with halving weights, plus weighted
+            # BCE variant: weighted BCE on the final logits plus deep
+            # supervision on all four decoder scales, plus weighted
             # cross-scale MSE consistency over the evidence maps when
-            # --consistency on.
+            # --consistency on. Weights: --ce-weight, --ds-alpha, --mse-beta.
             output, mse_list, l_list = model(input, eval_mode=False)
             ce_loss = loss_fn(output, target)
-            ds_weights = (0.5, 0.25, 0.125, 0.0625)
-            mse_weights = (0.5, 0.25, 0.125)
-            loss = ce_loss \
+            ds_weights = cfg.ds_weights
+            mse_weights = cfg.mse_weights
+            loss = cfg.ce_weight * ce_loss \
                 + sum(w * loss_fn(l, target) for w, l in zip(ds_weights, l_list))
             if consistency_on:
                 loss = loss + sum(w * m for w, m in zip(mse_weights, mse_list))
@@ -611,6 +611,10 @@ class Config:
 
         # Objective
         self.consistency = args.consistency
+        self.ce_weight = args.ce_weight
+        self.ds_weights = args.ds_weights
+        self.mse_weights = args.mse_weights
+        self.encoder_checkpoint = args.encoder_checkpoint
 
         # AMP
         self.amp = args.amp
@@ -769,7 +773,10 @@ def save_checkpoint(ckpt_path, args, model, optimizer, scheduler, epoch,
             'model': 'SegRDNet', 'pooling': args.pooling, 'num_classes': args.num_classes,
             'img_size': args.img_size, 'optimizer': args.optimizer, 'lr': args.lr,
             'weight_decay': args.weight_decay, 'scheduler_name': args.scheduler,
+            'sched_step_size': args.sched_step_size, 'sched_gamma': args.sched_gamma,
             'batch_size': args.batch_size, 'consistency': args.consistency,
+            'ce_weight': args.ce_weight, 'ds_weights': list(args.ds_weights),
+            'mse_weights': list(args.mse_weights), 'encoder_checkpoint': args.encoder_checkpoint,
             'label_columns': args.label_columns, 'seed': args.seed,
         },
         'rng': {
@@ -813,6 +820,17 @@ def load_checkpoint(path, model, optimizer, scheduler, device):
 # =============================================================================
 # MAIN
 # =============================================================================
+def parse_weight_list(raw: str, count: int, name: str) -> tuple:
+    """Parse a comma-separated positive weight tuple (deep supervision / MSE)."""
+    try:
+        values = tuple(float(v) for v in raw.split(',') if v.strip())
+    except ValueError as exc:
+        raise SystemExit(f'--{name} must be comma-separated numbers, got {raw!r}') from exc
+    if len(values) != count or any(v <= 0 for v in values):
+        raise SystemExit(f'--{name} needs {count} positive weights, got {values}')
+    return values
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Chen's Unet (SegRDNet) RSNA ICH Training")
 
@@ -868,6 +886,10 @@ def parse_args():
     parser.add_argument('--lr', default=1e-4, type=float)
     parser.add_argument('--weight-decay', default=1e-4, type=float)
     parser.add_argument('--scheduler', default='cosine', type=str, choices=['cosine', 'step', 'plateau'])
+    parser.add_argument('--sched-step-size', default=None, type=int,
+                        help='StepLR step size in epochs (default: epochs // 3)')
+    parser.add_argument('--sched-gamma', default=0.1, type=float,
+                        help='StepLR multiplicative decay')
 
     # Regularization
     parser.add_argument('--grad-clip', default=1.0, type=float)
@@ -875,6 +897,22 @@ def parse_args():
     # Objective
     parser.add_argument('--consistency', default='off', choices=['on', 'off'], type=str,
                         help='Cross-scale MSE consistency term (paper Eq. 7); deep supervision is always on')
+
+    # Objective weights (paper Appendix C: alpha = 2, 0.5, 0.25, 0.125;
+    # beta = 0.5, 0.25, 0.125). Defaults reproduce this repo's original recipe.
+    parser.add_argument('--ce-weight', default=1.0, type=float,
+                        help='Weight of the main BCE on the final decoder output')
+    parser.add_argument('--ds-alpha', default='0.5,0.25,0.125,0.0625', type=str,
+                        help='Deep-supervision weights for l_out_3,l_out_2,l_out_1,l_out_0 (alpha, 4 values)')
+    parser.add_argument('--mse-beta', default='0.5,0.25,0.125', type=str,
+                        help='Cross-scale MSE consistency weights (beta, 3 values)')
+    parser.add_argument('--paper-hparams', action='store_true',
+                        help='Chen & Kuo defaults: SGD + step scheduler, ce weight 2, alpha 0.5/0.25/0.125, '
+                             'beta 0.5/0.25/0.125, consistency on. Explicit flags override it.')
+
+    # Stage-1 (RSNA classification pretraining of the rdnet_tiny backbone)
+    parser.add_argument('--encoder-checkpoint', default=None, type=str,
+                        help='Stage-1 checkpoint for the rdnet_tiny backbone (timm saver or raw state dict)')
 
     # System
     parser.add_argument('--seed', default=42, type=int)
@@ -906,6 +944,23 @@ def parse_args():
         parser.error('Set MICCAI_RSNA_ICH_DATA_ROOT or pass --data-dir to the RSNA ICH data directory.')
     if args.smoke:
         args.epochs = min(args.epochs, 2)
+    if args.paper_hparams:
+        # Fill in only the flags the user did not set explicitly, so a single
+        # --lr or --scheduler override still works on top of the paper recipe.
+        provided = {token for token in sys.argv[1:] if token.startswith('--')}
+        paper_defaults = {
+            '--optimizer': ('optimizer', 'sgd'),
+            '--scheduler': ('scheduler', 'step'),
+            '--ce-weight': ('ce_weight', 2.0),
+            '--ds-alpha': ('ds_alpha', '0.5,0.25,0.125'),
+            '--mse-beta': ('mse_beta', '0.5,0.25,0.125'),
+            '--consistency': ('consistency', 'on'),
+        }
+        for flag, (attr, value) in paper_defaults.items():
+            if flag not in provided:
+                setattr(args, attr, value)
+    args.ds_weights = parse_weight_list(args.ds_alpha, 4, 'ds-alpha')
+    args.mse_weights = parse_weight_list(args.mse_beta, 3, 'mse-beta')
     return args
 
 
@@ -1012,6 +1067,49 @@ def load_and_split_data(args, cfg):
     return train_df, val_df
 
 
+def load_stage1_encoder(model: SegRDNet, checkpoint: str) -> None:
+    """Load a stage-1 (RSNA classification) checkpoint into the rdnet_tiny backbone.
+
+    Stage 1 trains the bare timm rdnet_tiny; SegRDNet keeps it at ``model.model``.
+    Shape-mismatched entries (e.g. a stage-1 head of a different class count)
+    are dropped with a warning instead of failing the run.
+    """
+    state = torch.load(checkpoint, map_location='cpu', weights_only=False)
+    if isinstance(state, dict):
+        for key in ('state_dict', 'model'):
+            if key in state and isinstance(state[key], dict):
+                state = state[key]
+                break
+    if not isinstance(state, dict):
+        raise SystemExit(f'Unsupported stage-1 checkpoint structure: {checkpoint}')
+    state = {k[len('module.'):] if k.startswith('module.') else k: v for k, v in state.items()}
+    target = model.model
+    model_state = target.state_dict()
+    filtered = {}
+    dropped = []
+    for key, value in state.items():
+        if key in model_state and model_state[key].shape == value.shape:
+            filtered[key] = value
+        else:
+            dropped.append(key)
+    missing, unexpected = target.load_state_dict(filtered, strict=False)
+    coverage = len(filtered) / max(1, len(model_state))
+    print(f'Stage-1 encoder checkpoint {checkpoint}: loaded {len(filtered)}/{len(model_state)} '
+          f'backbone tensors ({coverage:.1%} coverage)')
+    if dropped:
+        print(f'  dropped (missing or shape-mismatched): {len(dropped)}, e.g. {dropped[:5]}')
+    if unexpected:
+        print(f'  unexpected keys ignored: {len(unexpected)}, e.g. {list(unexpected)[:5]}')
+    if missing:
+        print(f'  backbone tensors left at init: {len(missing)}, e.g. {list(missing)[:5]}')
+    if coverage < 0.9:
+        raise SystemExit(
+            f'Stage-1 checkpoint covers only {coverage:.1%} of the backbone; refusing to '
+            f'train from a mostly-uninitialized encoder. Check that the checkpoint is a '
+            f'timm rdnet_tiny stage-1 run (train_stage_1.py).'
+        )
+
+
 def main():
     args = parse_args()
     cfg = Config(args)
@@ -1042,7 +1140,10 @@ def main():
     consistency_txt = 'ON (paper Eq. 7)' if cfg.consistency == 'on' \
         else 'OFF (mse= still reported, monitor-only)'
     print(f"Loss: BCEWithLogitsLoss (pos_weight: {'on, cap ' + str(cfg.pos_weight_cap) if cfg.pos_weight else 'off'})"
-          f" + deep supervision 0.5/0.25/0.125/0.0625 | consistency MSE: {consistency_txt}")
+          f" | ce weight {cfg.ce_weight}, deep supervision alpha {cfg.ds_weights}"
+          f" | consistency MSE: {consistency_txt}, beta {cfg.mse_weights}")
+    if cfg.encoder_checkpoint:
+        print(f"Stage-1 encoder checkpoint: {cfg.encoder_checkpoint}")
     print(f"Labels ({cfg.num_classes}): {cfg.label_columns}")
     print(f"Pooling: {cfg.pooling}")
     print(f"Data: {os.path.join(cfg.data_dir, cfg.metadata_file)} | images: {os.path.join(cfg.data_dir, cfg.img_dir)}")
@@ -1125,6 +1226,8 @@ def main():
         num_classes=cfg.num_classes,
         pooling=cfg.pooling,
     )
+    if cfg.encoder_checkpoint:
+        load_stage1_encoder(model, cfg.encoder_checkpoint)
 
     model.to(cfg.device)
 
@@ -1168,7 +1271,8 @@ def main():
     if cfg.scheduler == 'cosine':
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs, eta_min=cfg.lr * 0.01)
     elif cfg.scheduler == 'step':
-        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=cfg.epochs // 3, gamma=0.1)
+        step_size = args.sched_step_size or cfg.epochs // 3
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=step_size, gamma=args.sched_gamma)
     elif cfg.scheduler == 'plateau':
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', patience=5, factor=0.5)
     else:

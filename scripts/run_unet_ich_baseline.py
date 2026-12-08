@@ -60,6 +60,21 @@ def parse_args() -> argparse.Namespace:
                         help="Spatial pooling of the evidence maps forwarded to the trainer")
     parser.add_argument("--consistency", default="off", choices=["on", "off"], type=str,
                         help="Cross-scale MSE consistency term (paper Eq. 7); deep supervision is always on")
+    parser.add_argument("--paper-hparams", action="store_true",
+                        help="Chen & Kuo Appendix C recipe: SGD + step scheduler, ce weight 2, "
+                             "alpha 0.5/0.25/0.125, beta 0.5/0.25/0.125, consistency on")
+    parser.add_argument("--optimizer", default=None, choices=["adamw", "sgd"],
+                        help="Optimizer override (default: trainer's adamw; paper: sgd)")
+    parser.add_argument("--lr", type=float, default=None, help="Learning rate override")
+    parser.add_argument("--scheduler", default=None, choices=["cosine", "step", "plateau"],
+                        help="Scheduler override (paper: step)")
+    parser.add_argument("--ce-weight", type=float, default=None)
+    parser.add_argument("--ds-alpha", default=None, type=str,
+                        help="Deep-supervision weights l3,l2,l1,l0 (paper: 0.5,0.25,0.125)")
+    parser.add_argument("--mse-beta", default=None, type=str,
+                        help="MSE consistency weights (paper: 0.5,0.25,0.125)")
+    parser.add_argument("--encoder-checkpoint", default=None, type=Path,
+                        help="Stage-1 RSNA checkpoint for the rdnet_tiny backbone")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--no-multi-gpu", action="store_true",
@@ -180,6 +195,22 @@ def main() -> int:
     ])
     if args.img_name_column:
         command.extend(["--img-name-column", args.img_name_column])
+    if args.paper_hparams:
+        command.append("--paper-hparams")
+    if args.optimizer:
+        command.extend(["--optimizer", args.optimizer])
+    if args.lr is not None:
+        command.extend(["--lr", str(args.lr)])
+    if args.scheduler:
+        command.extend(["--scheduler", args.scheduler])
+    if args.ce_weight is not None:
+        command.extend(["--ce-weight", str(args.ce_weight)])
+    if args.ds_alpha:
+        command.extend(["--ds-alpha", args.ds_alpha])
+    if args.mse_beta:
+        command.extend(["--mse-beta", args.mse_beta])
+    if args.encoder_checkpoint:
+        command.extend(["--encoder-checkpoint", str(args.encoder_checkpoint)])
     if args.max_train_samples is not None:
         command.extend(["--max-train-samples", str(args.max_train_samples)])
     if args.no_filter_missing:
@@ -207,6 +238,10 @@ def main() -> int:
     print("  Model: SegRDNet (UNet) baseline, multi-label ICH (BCE + deep supervision)")
     print(f"  Pooling: {args.pooling}")
     print(f"  Consistency MSE (Eq. 7): {args.consistency}")
+    if args.paper_hparams:
+        print("  Paper hyperparameters: on (SGD, step scheduler, ce 2, alpha 0.5/0.25/0.125, beta 0.5/0.25/0.125)")
+    if args.encoder_checkpoint:
+        print(f"  Stage-1 encoder checkpoint: {args.encoder_checkpoint}")
     print("  Epochs:", args.epochs)
     print("  Seed:", args.seed)
     print(f"  Data: {Path(args.data_dir) / args.metadata_file}")
@@ -238,6 +273,12 @@ def main() -> int:
         summary.write(f"- Seed: {args.seed}\n- Epochs: {args.epochs}\n")
         summary.write(f"- Pooling: {args.pooling}\n")
         summary.write(f"- Consistency MSE (Eq. 7): {args.consistency}\n")
+        if args.paper_hparams:
+            summary.write("- Paper hyperparameters: on (SGD, step scheduler, ce 2, alpha 0.5/0.25/0.125, beta 0.5/0.25/0.125)\n")
+        if args.optimizer:
+            summary.write(f"- Optimizer: {args.optimizer}, lr {args.lr}\n")
+        if args.encoder_checkpoint:
+            summary.write(f"- Stage-1 encoder checkpoint: {args.encoder_checkpoint}\n")
         summary.write(f"- Labels: {args.label_columns}\n")
         summary.write(f"- Data: {Path(args.data_dir) / args.metadata_file}\n")
         if args.max_train_samples is not None:

@@ -383,6 +383,9 @@ def main():
                     help='Comma-separated 0/1 label columns, in model output order')
     ap.add_argument('--img-size', type=int, default=512)
     ap.add_argument('--num-images', type=int, default=4)
+    ap.add_argument('--ids', default=None,
+                    help='Comma-separated image ids to visualize exactly (overrides auto-picking); '
+                         'use the selected_images.csv manifest of a previous run to reuse its set')
     ap.add_argument('--mode', default='both', choices=['maps', 'gradcam', 'both'],
                     help='maps: per-scale evidence maps; gradcam: paper-style lse3.check GradCAM')
     ap.add_argument('--out-dir', default='explanations_ich_out')
@@ -413,7 +416,22 @@ def main():
               f'picking from the {int(have.sum())} available')
         df = df[have].copy()
 
-    picks = pick_images(df, label_names, args.num_images, args.img_id_column, args.img_name_column)
+    if args.ids:
+        wanted = [i.strip() for i in args.ids.split(',') if i.strip()]
+        id_series = df[id_col].astype(str)
+        known = set(id_series)
+        missing_ids = [i for i in wanted if i not in known]
+        if missing_ids:
+            raise SystemExit(f'--ids not found in the (on-disk) metadata: {missing_ids[:5]}')
+        picks = [df.loc[id_series[id_series == i].index[0]] for i in wanted]
+    else:
+        picks = pick_images(df, label_names, args.num_images, args.img_id_column, args.img_name_column)
+
+    # Manifest so a later comparison visualizes exactly the same images.
+    manifest = pd.DataFrame(picks).reset_index(drop=True)
+    manifest_cols = [id_col] + [c for c in label_names if c in manifest.columns]
+    manifest[manifest_cols].to_csv(os.path.join(args.out_dir, 'selected_images.csv'), index=False)
+    print(f"Selected images manifest: {os.path.join(args.out_dir, 'selected_images.csv')}")
     dataset = ICHDataset(df, os.path.join(args.data_dir, args.img_dir),
                          label_columns=label_names,
                          img_id_column=args.img_id_column,

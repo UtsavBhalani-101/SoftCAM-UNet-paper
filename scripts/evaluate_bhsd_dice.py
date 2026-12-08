@@ -106,7 +106,32 @@ def parse_mask_code_map(raw: str) -> dict[str, int]:
 
 
 def load_split_case_ids(path: Path, split_name: str) -> set[str]:
-    """Read one split's case IDs from the official BHSD dataset.json."""
+    """Read one split's case IDs from the official BHSD dataset.json or a CSV.
+
+    CSVs (e.g. the frozen bhsd_tuning_scans.csv / bhsd_test_scans.csv) must
+    carry a case-id column (scan_id/case_id/case/series_id); values may carry
+    a .nii/.nii.gz suffix, which is stripped to match the prepared case folder
+    names.
+    """
+    if path.suffix.lower() == ".csv":
+        frame = pd.read_csv(path)
+        id_column = next(
+            (c for c in ("scan_id", "case_id", "case", "series_id") if c in frame.columns),
+            None,
+        )
+        if id_column is None:
+            raise SystemExit(
+                f"{path} has no case-id column (tried scan_id/case_id/case/series_id); "
+                f"available: {list(frame.columns)}"
+            )
+        ids = frame[id_column].dropna().astype(str)
+        ids = ids[ids != ""]
+        case_ids = {
+            value.removesuffix(".nii.gz").removesuffix(".nii") for value in ids
+        }
+        if not case_ids:
+            raise SystemExit(f"{path} contains no case IDs in column '{id_column}'")
+        return case_ids
     data = json.loads(path.read_text(encoding="utf-8"))
     ids = data.get(split_name) if isinstance(data, dict) else None
     if not isinstance(ids, list) or not ids:
@@ -241,28 +266,96 @@ def load_model(checkpoint: Path, pooling: str, device: torch.device) -> torch.nn
     return model
 
 
-def forward_with_fc3(model: torch.nn.Module, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    captured: dict[str, torch.Tensor] = {}
-    hook = model.fc3.register_forward_hook(
-        lambda _module, _inputs, output: captured.__setitem__("map", output)
-    )
-    try:
+class ClassNet(torch.nn.Module):
+    """Wrapper from the paper's demo: forward returns one class logit."""
+
+    def __init__(self, model: torch.nn.Module, index: int = 0):
+        super().__init__()
+        self.model = model
+        self.index = index
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        final = self.model(x, eval_mode=True)
+        return final[:, self.index]
+
+
+class SelectedLogitTarget:
+    """Target on the already-selected class logit of ClassNet."""
+
+    def __call__(self, model_output: torch.Tensor) -> torch.Tensor:
+        return model_output.sum()
+
+
+class FC3MapExtractor:
+    """Forward-only evidence maps: hook the fc3 pre-LSE per-class scores (128x128)."""
+
+    source = "fc3_pre_lse"
+
+    def __init__(self, model: torch.nn.Module):
+        self.model = model
+
+    def __call__(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        captured: dict[str, torch.Tensor] = {}
+        hook = self.model.fc3.register_forward_hook(
+            lambda _module, _inputs, output: captured.__setitem__("map", output)
+        )
+        try:
+            with torch.no_grad():
+                logits = self.model(images, eval_mode=True)
+        finally:
+            hook.remove()
+        if "map" not in captured:
+            raise RuntimeError("SegRDNet fc3 evidence-map hook did not run")
+        return logits, captured["map"]
+
+
+class GradCAMMapExtractor:
+    """Paper-protocol heatmaps: Grad-CAM at ``lse3.check`` (Algorithm 1's Grad-CAM(I)).
+
+    One Grad-CAM pass per subtype per batch; the 'any' channel stays zero
+    because masks only use subtype channels and class gates read the logits.
+    """
+
+    source = "gradcam_lse3_check"
+
+    def __init__(self, model: torch.nn.Module, model_labels: tuple[str, ...]):
+        try:
+            from pytorch_grad_cam import GradCAM
+        except ImportError as exc:
+            raise SystemExit(
+                "--heatmap-source gradcam requires pytorch-grad-cam: pip install pytorch-grad-cam"
+            ) from exc
+        self.model = model
+        self.channel_by_label = subtype_channel_indices(model_labels)
+        self.cam = GradCAM(
+            model=ClassNet(model),
+            target_layers=[model.lse3.check],
+        )
+
+    def __call__(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.no_grad():
-            logits = model(images, eval_mode=True)
-    finally:
-        hook.remove()
-    if "map" not in captured:
-        raise RuntimeError("SegRDNet fc3 evidence-map hook did not run")
-    return logits, captured["map"]
+            logits = self.model(images, eval_mode=True)
+        batch, _, height, width = images.shape
+        maps = torch.zeros(batch, len(MODEL_LABELS), height, width, device=images.device)
+        try:
+            for label, channel in self.channel_by_label.items():
+                grayscale = self.cam(
+                    input_tensor=images,
+                    targets=[SelectedLogitTarget() for _ in range(batch)],
+                )
+                maps[:, channel] = torch.from_numpy(grayscale).to(images.device)
+        finally:
+            self.cam.activations_and_grads.release()
+        return logits, maps
 
 
-def calibrate_class_thresholds(model: torch.nn.Module, loader: DataLoader,
+def calibrate_class_thresholds(extractor, loader: DataLoader,
                                device: torch.device,
                                model_labels: tuple[str, ...],
                                allow_unstable: bool) -> tuple[dict[str, float], dict[str, int]]:
     probs_all, targets_all = [], []
     for images, targets in loader:
-        logits, _ = forward_with_fc3(model, images.to(device, non_blocking=True))
+        logits, _ = extractor(images.to(device, non_blocking=True))
         probs_all.append(torch.sigmoid(logits).cpu().numpy())
         targets_all.append(targets.numpy())
     probabilities = np.concatenate(probs_all, axis=0)
@@ -307,7 +400,7 @@ def scaled_map_bins(maps: torch.Tensor, model_labels: tuple[str, ...]) -> torch.
     return torch.ceil(maps).clamp_(0, 255).to(torch.int64), channel_by_label
 
 
-def tune_mask_thresholds(model: torch.nn.Module, loader: DataLoader, device: torch.device,
+def tune_mask_thresholds(extractor, loader: DataLoader, device: torch.device,
                          model_labels: tuple[str, ...], class_thresholds: dict[str, float],
                          mask_code_by_label: Mapping[str, int],
                          fallback: Mapping[str, float]) -> tuple[dict[str, float], dict[str, Any]]:
@@ -326,7 +419,7 @@ def tune_mask_thresholds(model: torch.nn.Module, loader: DataLoader, device: tor
 
     for images, masks, _ in loader:
         images = images.to(device, non_blocking=True)
-        logits, maps = forward_with_fc3(model, images)
+        logits, maps = extractor(images)
         maps = resize_evidence_maps(maps, (images.shape[-2], images.shape[-1])).cpu()
         probabilities = torch.sigmoid(logits).cpu()
         bins, _ = scaled_map_bins(maps, model_labels)
@@ -386,6 +479,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--img-id-column", default="image_id")
     parser.add_argument("--img-name-column", default=None)
     parser.add_argument("--pooling", choices=("lse", "avg"), default="lse")
+    parser.add_argument("--heatmap-source", choices=("fc3", "gradcam"), default="fc3",
+                        help="fc3: forward-only pre-LSE evidence maps (Section 3.2's 128x128 class scores); "
+                             "gradcam: Grad-CAM at lse3.check as Algorithm 1 literally writes it")
     parser.add_argument("--img-size", type=int, default=512)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--workers", type=int, default=4)
@@ -397,8 +493,8 @@ def parse_args() -> argparse.Namespace:
                              "trainer's --label-columns (default: epidural,intraparenchymal,"
                              "intraventricular,subarachnoid,subdural,any)")
     parser.add_argument("--test-split-file", type=Path, default=None,
-                        help="Official BHSD dataset.json; restricts evaluation to the cases in "
-                             "--test-split-name (the release specifies 96 test and 96 train cases)")
+                        help="Official BHSD dataset.json or a CSV with a case-id column; restricts "
+                             "evaluation to those cases (the release specifies 96 test and 96 train cases)")
     parser.add_argument("--test-split-name", default="test")
     parser.add_argument("--allow-unstable-thresholds", action="store_true",
                         help="Accept a calibration subtype with fewer than 10 positives instead of failing")
@@ -419,7 +515,7 @@ def parse_args() -> argparse.Namespace:
              "paper's Table 4 thresholds (Algorithm 1).",
     )
     parser.add_argument("--mask-tuning-split-file", type=Path, default=None,
-                        help="CSV listing the BHSD tuning cases (e.g. splits/bhsd_tuning_scans.csv)")
+                        help="CSV or dataset.json listing the BHSD tuning cases (e.g. splits/bhsd_tuning_scans.csv)")
     parser.add_argument("--mask-tuning-split-name", default="tuning")
     parser.add_argument("--image-subdir", default="images")
     parser.add_argument("--mask-subdir", default="labels")
@@ -558,10 +654,17 @@ def main() -> int:
 
     device = torch.device("cuda")
     model = load_model(args.checkpoint, args.pooling, device)
+    if args.heatmap_source == "gradcam":
+        extractor = GradCAMMapExtractor(model, model_labels)
+        print("Heatmap source: Grad-CAM at lse3.check (paper Algorithm 1 wording); "
+              "one backward pass per subtype per batch - expect a slow run")
+    else:
+        extractor = FC3MapExtractor(model)
+        print("Heatmap source: fc3 pre-LSE evidence maps (forward-only)")
     calibration_positive_counts: dict[str, int] = {}
     if class_thresholds is None:
         class_thresholds, calibration_positive_counts = calibrate_class_thresholds(
-            model, calibration_loader, device, model_labels,
+            extractor, calibration_loader, device, model_labels,
             args.allow_unstable_thresholds,
         )
     else:
@@ -597,7 +700,7 @@ def main() -> int:
             num_workers=args.workers, pin_memory=True,
         )
         tuned_thresholds, tuning_report = tune_mask_thresholds(
-            model, tuning_loader, device, model_labels, class_thresholds,
+            extractor, tuning_loader, device, model_labels, class_thresholds,
             mask_code_by_label, PAPER_MASK_THRESHOLDS,
         )
         mask_thresholds = tuned_thresholds
@@ -616,7 +719,7 @@ def main() -> int:
     slice_count = 0
     for images, masks, relative_paths in bhsd_loader:
         images = images.to(device, non_blocking=True)
-        logits, maps = forward_with_fc3(model, images)
+        logits, maps = extractor(images)
         maps = resize_evidence_maps(maps, (args.img_size, args.img_size)).cpu()
         probabilities = torch.sigmoid(logits).cpu()
         for index, relative in enumerate(relative_paths):
@@ -660,6 +763,8 @@ def main() -> int:
         "model": "SegRDNet",
         "checkpoint": str(args.checkpoint.resolve()),
         "pooling": args.pooling,
+        "heatmap_source": extractor.source,
+        "heatmap_target_layer": "lse3.check" if args.heatmap_source == "gradcam" else "fc3 output hook",
         "label_columns": list(model_labels),
         "bhsd_root": str(args.bhsd_root.resolve()),
         "official_test_split": split_info,
@@ -703,12 +808,13 @@ def main() -> int:
             "dice_average": dice_average,
         },
         "notes": (
-            "Dice is computed from thresholded fc3 subtype evidence maps. The "
-            "upstream demo instead generates heatmaps with Grad-CAM on "
-            "lse3.check, so this is an FC3-evidence-map Dice, not a "
-            "reproduction of the paper's Grad-CAM heatmap protocol. It is "
-            "comparable to the paper only when model training, BHSD "
-            "preprocessing, threshold calibration, and case selection match."
+            "Dice is computed from thresholded subtype heatmaps. With "
+            "heatmap_source=fc3 the maps are the pre-LSE per-class scores at "
+            "fc3 (Section 3.2's 128x128 tensor, forward-only); with "
+            "heatmap_source=gradcam they are Grad-CAM maps at lse3.check, as "
+            "Algorithm 1 literally writes Grad-CAM(I). It is comparable to the "
+            "paper only when model training, BHSD preprocessing, threshold "
+            "calibration, and case selection match."
         ),
     }
     (run_dir / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
