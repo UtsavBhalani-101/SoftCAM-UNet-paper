@@ -53,7 +53,7 @@ train:
   version: v2
   sparsity: true
   batch_reg_record: true
-  pretrained: true
+  pretrained: false
   checkpoint: null
   epochs: 1
   batch_size: 8
