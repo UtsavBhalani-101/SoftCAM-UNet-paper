@@ -32,6 +32,10 @@ checkpoints/
 third_party/chen_unet/experiments_segrd_segmentation_out/
 docs/
 reports/
+# SoftCAM reference-repo examples and paper artifacts (not needed for DDR training)
+/third_party/interpretable-sparse-activation/files/images/
+/third_party/interpretable-sparse-activation/files/csv_files/kaggle_gradable_*.csv
+/third_party/interpretable-sparse-activation/files/models_architectures.png
 *.pth
 *.pt
 *.ckpt
