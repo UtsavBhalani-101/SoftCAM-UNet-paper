@@ -10,7 +10,7 @@ from .loader import pil_loader
 from .transforms import data_transforms, simple_transform, our_transform
 from .dataset import DatasetFromDict, CustomizedImageFolder, KaggleDataset, EyepacsDataset
 from utils.func import mean_and_std, print_dataset_info
-from .our_dataset import APTOSDataset, FundusDataset, FundusDataset_1024
+from .our_dataset import APTOSDataset, FundusDataset
 
 
 def generate_dataset(cfg):
