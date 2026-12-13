@@ -87,6 +87,11 @@ def main() -> int:
         raise SystemExit(f"APTOS root must contain train.csv and train_images/: {data_root}")
     if not config.is_file():
         raise SystemExit(f"Sparse APTOS config not found: {config}")
+    if args.wandb and not os.environ.get("WANDB_API_KEY"):
+        raise SystemExit(
+            "W&B logging was requested, but WANDB_API_KEY is missing from this notebook process. "
+            "Load the Kaggle secret, set os.environ['WANDB_API_KEY'], and rerun."
+        )
     config_values = yaml.safe_load(config.read_text(encoding="utf-8"))
     train_config = config_values["train"]
     data_config = config_values["data"]

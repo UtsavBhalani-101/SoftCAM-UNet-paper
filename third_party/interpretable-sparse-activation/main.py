@@ -80,33 +80,49 @@ def main():
         dist.barrier()
     logger = SummaryWriter(log_path) if is_main else None
     wandb_run = None
+    wandb_init_error = None
     if args.wandb and is_main:
         try:
             import wandb
         except ImportError as exc:
-            raise SystemExit('W&B logging was requested, but wandb is not installed. Run: pip install wandb') from exc
-        wandb_run = wandb.init(
-            project=args.wandb_project,
-            entity=args.wandb_entity,
-            name=args.wandb_run_name,
-            job_type='smoke' if args.smoke else 'train',
-            config={
-                'model': cfg.train.network,
-                'dataset': cfg.base.dataset,
-                'epochs': 1 if args.smoke else cfg.train.epochs,
-                'input_size': cfg.data.input_size,
-                'batch_size_global': cfg.train.batch_size,
-                'micro_batch_size_per_gpu': getattr(cfg.train, 'micro_batch_size', cfg.train.batch_size),
-                'gpus': world_size,
-                'seed': cfg.base.random_seed,
-                'amp': bool(getattr(cfg.train, 'amp', False)),
-                'pretrained': bool(cfg.train.pretrained),
-                'sparsity': bool(cfg.train.sparsity),
-                'config_path': os.path.abspath(args.config),
-                'run_dir': os.path.abspath(os.environ.get('MICCAI_SPARSE_RUN_DIR', save_path)),
-                'smoke': bool(args.smoke),
-            },
-        )
+            wandb_init_error = 'wandb is not installed. Run: pip install wandb'
+        if wandb_init_error is None:
+            try:
+                wandb_run = wandb.init(
+                    project=args.wandb_project,
+                    entity=args.wandb_entity,
+                    name=args.wandb_run_name,
+                    job_type='smoke' if args.smoke else 'train',
+                    config={
+                        'model': cfg.train.network,
+                        'dataset': cfg.base.dataset,
+                        'epochs': 1 if args.smoke else cfg.train.epochs,
+                        'input_size': cfg.data.input_size,
+                        'batch_size_global': cfg.train.batch_size,
+                        'micro_batch_size_per_gpu': getattr(cfg.train, 'micro_batch_size', cfg.train.batch_size),
+                        'gpus': world_size,
+                        'seed': cfg.base.random_seed,
+                        'amp': bool(getattr(cfg.train, 'amp', False)),
+                        'pretrained': bool(cfg.train.pretrained),
+                        'sparsity': bool(cfg.train.sparsity),
+                        'config_path': os.path.abspath(args.config),
+                        'run_dir': os.path.abspath(os.environ.get('MICCAI_SPARSE_RUN_DIR', save_path)),
+                        'smoke': bool(args.smoke),
+                    },
+                )
+            except Exception as exc:
+                wandb_init_error = '{}: {}'.format(type(exc).__name__, exc)
+
+    if distributed and args.wandb:
+        init_status = [wandb_init_error]
+        dist.broadcast_object_list(init_status, src=0)
+        wandb_init_error = init_status[0]
+    if wandb_init_error:
+        if logger:
+            logger.close()
+        if distributed:
+            dist.destroy_process_group()
+        raise SystemExit('W&B initialization failed: {}'.format(wandb_init_error))
 
     #if (cfg.base.dataset == 'kaggle_1024'):
     #    cfg = create_split(cfg)
