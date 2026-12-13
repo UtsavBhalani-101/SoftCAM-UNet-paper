@@ -1,5 +1,6 @@
 import os
 import math
+import warnings
 from contextlib import nullcontext
 import torch
 import torch.distributed as dist
@@ -27,7 +28,7 @@ def get_activation(name, version):
             activation[name] = input
     return hook
 
-def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
+def train(cfg, model, train_dataset, val_dataset, estimator, logger=None, wandb_run=None):
     
     device = cfg.base.device
     optimizer = initialize_optimizer(cfg, model)
@@ -76,7 +77,12 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
     world_size = dist.get_world_size() if distributed else 1
     accumulation_steps = max(1, math.ceil(cfg.train.batch_size / (micro_batch_size * world_size)))
     amp_enabled = bool(getattr(cfg.train, 'amp', False)) and torch.device(device).type == 'cuda'
-    scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
+    if hasattr(torch, 'amp') and hasattr(torch.amp, 'GradScaler'):
+        scaler = torch.amp.GradScaler('cuda', enabled=amp_enabled)
+    else:  # Compatibility with the repository's older pinned PyTorch version.
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', category=FutureWarning, message='.*torch.cuda.amp.GradScaler.*')
+            scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
 
     for epoch in range(1, cfg.train.epochs + 1):
         # resampling weight update
@@ -362,6 +368,38 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
                 logger.add_scalar('training kappa', avg_kappa, epoch)
                 train_kappa.append(avg_kappa)
 
+        if wandb_run is not None and is_main:
+            wandb_metrics = {
+                'epoch': epoch,
+                'train/loss': float(avg_loss),
+                'train/accuracy': float(avg_acc),
+                'train/learning_rate': float(curr_lr),
+                'train/l1_regularization': float(avg_epoch_l1_reg),
+            }
+            if cfg.data.binary:
+                wandb_metrics.update({
+                    'train/auc': float(t_auc),
+                    'train/auprc': float(t_auprc),
+                })
+            else:
+                wandb_metrics['train/qwk'] = float(avg_kappa)
+                wandb_metrics['train/bin_accuracy'] = float(avg_bin_acc)
+            if epoch % cfg.train.eval_interval == 0:
+                wandb_metrics.update({
+                    'validation/loss': float(loss_),
+                    'validation/accuracy': float(acc),
+                })
+                if cfg.data.binary:
+                    wandb_metrics.update({
+                        'validation/auc': float(v_auc),
+                        'validation/auprc': float(v_auprc),
+                    })
+                else:
+                    wandb_metrics['validation/qwk'] = float(kappa)
+                    wandb_metrics['validation/bin_accuracy'] = float(bin_acc)
+                    wandb_run.summary['best_validation_qwk'] = float(kappa_indicator)
+            wandb_run.log(wandb_metrics, step=epoch)
+
         if distributed:
             dist.barrier()
 
@@ -371,31 +409,27 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
         lr.append(curr_lr)
         e_CE_loss.append(avg_CE_loss); e_reg.append(avg_act_map); e_l1_reg.append(avg_epoch_l1_reg)
 
-        df = pd.DataFrame({
-            'train_loss': train_loss, 'train_acc': train_acc, 'lr': lr, 
-            'val_loss': val_loss, 'val_acc': val_acc
-            })
-            
-        #print(f'len list: {len(train_bin_acc), len(train_auc), len(train_bin_kappa), len(val_kappa), len(train_kappa)}')
-        if cfg.data.binary:
-            if cfg.data.num_classes != 2: 
-                df['train_bin_acc'] = train_bin_acc; df['val_bin_acc'] = val_bin_acc
-            df['train_auc']= train_auc; df['train_auprc'] = train_auprc; df['train_sensitivity'] = train_sens
-            df['train_specificity'] = train_spec; df['train_precision'] = train_prec
-            #df['train_bin_kappa'] = train_bin_kappa; #df['val_bin_kappa']= val_bin_kappa
-
-            df['val_auc'] = val_auc;  df['val_auprc'] = val_auprc
-            df['val_sensitivity'] = val_sens; df['val_specificity'] = val_spec; df['val_precision'] = val_prec
-        else:
-             df['train_kappa']= train_kappa
-             df['val_kappa'] =  val_kappa
-        
-        if cfg.train.sparsity:
-            df['loss'] = e_CE_loss
-            df['l1_reg'] =  e_reg
-            df['l1_lambda_reg'] =  e_l1_reg
-        
         if is_main:
+            df = pd.DataFrame({
+                'train_loss': train_loss, 'train_acc': train_acc, 'lr': lr,
+                'val_loss': val_loss, 'val_acc': val_acc
+            })
+
+            if cfg.data.binary:
+                if cfg.data.num_classes != 2:
+                    df['train_bin_acc'] = train_bin_acc; df['val_bin_acc'] = val_bin_acc
+                df['train_auc'] = train_auc; df['train_auprc'] = train_auprc; df['train_sensitivity'] = train_sens
+                df['train_specificity'] = train_spec; df['train_precision'] = train_prec
+                df['val_auc'] = val_auc; df['val_auprc'] = val_auprc
+                df['val_sensitivity'] = val_sens; df['val_specificity'] = val_spec; df['val_precision'] = val_prec
+            else:
+                df['train_kappa'] = train_kappa
+                df['val_kappa'] = val_kappa
+
+            if cfg.train.sparsity:
+                df['loss'] = e_CE_loss
+                df['l1_reg'] = e_reg
+                df['l1_lambda_reg'] = e_l1_reg
             df.to_csv(os.path.join(save_path, 'summarize.csv'), index=False)
 
     # save final model

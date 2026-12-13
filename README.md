@@ -139,6 +139,12 @@ python scripts/run_sparse_activation_baseline.py --smoke
 python scripts/run_sparse_activation_baseline.py
 ```
 
+To send epoch metrics to Weights & Biases, install `wandb`, log in with a
+`WANDB_API_KEY` secret, and add `--wandb` to either command. Only the DDP
+rank 0 process creates the W&B run. The run records the config, train/validation
+loss and accuracy, QWK, binarized accuracy, learning rate, and sparsity penalty;
+TensorBoard and local run artifacts are retained.
+
 The launcher uses DDP, 512-pixel inputs, 20 epochs, target global batch 32,
 seed 42, and four workers. It processes four images per GPU and accumulates
 gradients to preserve the target batch (8 per GPU with two accumulation

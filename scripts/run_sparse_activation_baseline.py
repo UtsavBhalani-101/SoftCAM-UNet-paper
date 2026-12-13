@@ -40,6 +40,10 @@ def parse_args() -> argparse.Namespace:
                         help="Run one epoch on 200 train and 128 validation images using both GPUs.")
     parser.add_argument("--gpus", type=int, default=2,
                         help="Number of Kaggle GPUs to use (default: both T4s).")
+    parser.add_argument("--wandb", action="store_true", help="Enable rank-0 Weights & Biases metric logging.")
+    parser.add_argument("--wandb-project", default="softcam-unet-paper")
+    parser.add_argument("--wandb-entity", default=None)
+    parser.add_argument("--wandb-run-name", default=None)
     return parser.parse_args()
 
 
@@ -122,6 +126,9 @@ def main() -> int:
         "smoke": args.smoke,
         "smoke_train_images": 200 if args.smoke else None,
         "smoke_validation_images": 128 if args.smoke else None,
+        "wandb_enabled": args.wandb,
+        "wandb_project": args.wandb_project if args.wandb else None,
+        "wandb_entity": args.wandb_entity if args.wandb else None,
     })
 
     command = [
@@ -131,12 +138,22 @@ def main() -> int:
     ]
     if args.smoke:
         command.append("--smoke")
+    if args.wandb:
+        command.extend(["--wandb", "--wandb-project", args.wandb_project])
+        if args.wandb_entity:
+            command.extend(["--wandb-entity", args.wandb_entity])
+        if args.wandb_run_name:
+            command.extend(["--wandb-run-name", args.wandb_run_name])
     env = os.environ.copy()
     env.update({
         "MICCAI_DATA_ROOT": str(data_root),
         "MICCAI_SPARSE_RUN_DIR": str(run_dir),
         "PYTHONUNBUFFERED": "1",
         "OMP_NUM_THREADS": "1",
+        # Quiet CUDA stub / TensorFlow-style startup messages from imported dependencies.
+        "TF_CPP_MIN_LOG_LEVEL": "3",
+        "GLOG_minloglevel": "3",
+        "ABSL_MIN_LOG_LEVEL": "3",
     })
 
     print("Sparse Activation APTOS settings:")
@@ -146,6 +163,7 @@ def main() -> int:
     print(f"  Gradient accumulation steps: {accumulation_steps}")
     print(f"  Input size: {image_size}; workers: {workers}; seed: {seed}; AMP: {train_config.get('amp', False)}")
     print("  Initialization: random (pretrained checkpoint URL is unavailable)")
+    print(f"  W&B logging: {'enabled' if args.wandb else 'disabled'}")
     print("  Run directory:", run_dir)
 
     code, output = run_and_archive(command, sparse_root, log_path, env)

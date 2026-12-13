@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import random
+import inspect
 from datetime import datetime
 
 import torch
@@ -26,15 +27,19 @@ def main():
     world_size = int(os.environ.get('WORLD_SIZE', '1'))
     local_rank = int(os.environ.get('LOCAL_RANK', '0'))
     distributed = world_size > 1
-    if distributed:
-        dist.init_process_group(backend='nccl')
-    rank = dist.get_rank() if distributed else 0
-    is_main = rank == 0
     if torch.cuda.is_available():
         torch.cuda.set_device(local_rank)
         cfg.base.device = torch.device('cuda', local_rank)
     else:
         cfg.base.device = torch.device('cpu')
+    if distributed:
+        backend = 'nccl' if cfg.base.device.type == 'cuda' else 'gloo'
+        init_kwargs = {'backend': backend}
+        if backend == 'nccl' and 'device_id' in inspect.signature(dist.init_process_group).parameters:
+            init_kwargs['device_id'] = cfg.base.device
+        dist.init_process_group(**init_kwargs)
+    rank = dist.get_rank() if distributed else 0
+    is_main = rank == 0
     if not is_main:
         sys.stdout = open(os.devnull, 'w')
 
@@ -74,6 +79,34 @@ def main():
     if distributed:
         dist.barrier()
     logger = SummaryWriter(log_path) if is_main else None
+    wandb_run = None
+    if args.wandb and is_main:
+        try:
+            import wandb
+        except ImportError as exc:
+            raise SystemExit('W&B logging was requested, but wandb is not installed. Run: pip install wandb') from exc
+        wandb_run = wandb.init(
+            project=args.wandb_project,
+            entity=args.wandb_entity,
+            name=args.wandb_run_name,
+            job_type='smoke' if args.smoke else 'train',
+            config={
+                'model': cfg.train.network,
+                'dataset': cfg.base.dataset,
+                'epochs': 1 if args.smoke else cfg.train.epochs,
+                'input_size': cfg.data.input_size,
+                'batch_size_global': cfg.train.batch_size,
+                'micro_batch_size_per_gpu': getattr(cfg.train, 'micro_batch_size', cfg.train.batch_size),
+                'gpus': world_size,
+                'seed': cfg.base.random_seed,
+                'amp': bool(getattr(cfg.train, 'amp', False)),
+                'pretrained': bool(cfg.train.pretrained),
+                'sparsity': bool(cfg.train.sparsity),
+                'config_path': os.path.abspath(args.config),
+                'run_dir': os.path.abspath(os.environ.get('MICCAI_SPARSE_RUN_DIR', save_path)),
+                'smoke': bool(args.smoke),
+            },
+        )
 
     #if (cfg.base.dataset == 'kaggle_1024'):
     #    cfg = create_split(cfg)
@@ -109,7 +142,8 @@ def main():
         train_dataset=train_dataset,
         val_dataset=val_dataset,
         estimator=estimator,
-        logger=logger
+        logger=logger,
+        wandb_run=wandb_run,
     )
     #'''
 
@@ -167,6 +201,8 @@ def main():
         print('Training and evaluation complete in {:.0f}m {:.0f}s'.format(time_elapsed // 60, time_elapsed % 60))
     if logger:
         logger.close()
+    if wandb_run is not None:
+        wandb_run.finish()
     if distributed:
         dist.barrier()
         dist.destroy_process_group()

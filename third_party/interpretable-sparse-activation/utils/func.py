@@ -49,6 +49,10 @@ def parse_config():
         help='Print details of configs.'
     )
     parser.add_argument('--smoke', action='store_true', help='Run a one-epoch distributed smoke pass on small APTOS subsets.')
+    parser.add_argument('--wandb', action='store_true', help='Log rank-0 training metrics to Weights & Biases.')
+    parser.add_argument('--wandb-project', default='softcam-unet-paper')
+    parser.add_argument('--wandb-entity', default=None)
+    parser.add_argument('--wandb-run-name', default=None)
     args = parser.parse_args()
     return args
 
