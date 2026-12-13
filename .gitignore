@@ -26,6 +26,9 @@ desktop.ini
 
 # Data, model weights, and generated runs
 data/
+# This vendored repository's data/ directory contains Python source modules.
+!/third_party/interpretable-sparse-activation/data/
+!/third_party/interpretable-sparse-activation/data/**
 results/
 results2/
 checkpoints/
