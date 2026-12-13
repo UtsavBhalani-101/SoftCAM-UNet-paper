@@ -104,8 +104,9 @@ def main():
         evaluate(cfg, model, checkpoint, val_dataset, estimator, type_ds='validation')
         
         print('')
-        evaluate(cfg, model, checkpoint, test_dataset, estimator, type_ds='test')
-        print('')
+        if test_dataset is not None:
+            evaluate(cfg, model, checkpoint, test_dataset, estimator, type_ds='test')
+            print('')
 
     time_elapsed = time.time() - since
     print('Training and evaluation complete in {:.0f}m {:.0f}s'.format(time_elapsed // 60, time_elapsed % 60))

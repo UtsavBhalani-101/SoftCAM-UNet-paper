@@ -36,6 +36,7 @@ reports/
 /third_party/interpretable-sparse-activation/files/images/
 /third_party/interpretable-sparse-activation/files/csv_files/kaggle_gradable_*.csv
 /third_party/interpretable-sparse-activation/files/models_architectures.png
+/third_party/interpretable-sparse-activation/Outputs/
 *.pth
 *.pt
 *.ckpt

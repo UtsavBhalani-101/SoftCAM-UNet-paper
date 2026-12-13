@@ -51,6 +51,24 @@ def parse_config():
     return args
 
 def load_save_paths(cfg):
+    configured = getattr(cfg, 'save_paths', None)
+    configured_model = getattr(configured, 'model', None) if configured else None
+    configured_logger = getattr(configured, 'logger', None) if configured else None
+    if configured_model and configured_logger:
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+        timestamp_str = datetime.now().strftime('%Y%m%d-%H%M%S')
+
+        def resolve_output(path):
+            path = os.path.expandvars(os.path.expanduser(path))
+            if not os.path.isabs(path):
+                path = os.path.join(repo_root, path)
+            return os.path.join(path, timestamp_str)
+
+        return munchify({
+            'model': resolve_output(configured_model),
+            'logger': resolve_output(configured_logger),
+        })
+
     # @kerol: default paths
     timestamp_str = datetime.now().strftime("%d-%m-%Y_%H:%M:%S")
     # save path
@@ -77,7 +95,16 @@ def load_save_paths(cfg):
 
 def data_path(cfg, cfg_path):
     paths = {}
-    if cfg.base.dataset in ['kaggle_224', 'kaggle_512']: 
+    if cfg.base.dataset == 'aptos':
+        env_name = cfg.base.data_root_env
+        root = os.environ.get(env_name)
+        if not root:
+            raise ValueError(
+                f"Set {env_name} to the folder containing APTOS train.csv and train_images/."
+            )
+        paths['root'] = os.path.abspath(os.path.expanduser(root))
+        paths['dset_dir'] = cfg.aptos.image_dir
+    elif cfg.base.dataset in ['kaggle_224', 'kaggle_512']: 
         paths['dset_dir'] = cfg_path.dset.dset_dir_224 if cfg.base.dataset == 'kaggle_224' else cfg_path.dset.dset_dir_512
         if socket.gethostname() in ['kerol', 'rouss']:
             paths['root'] = cfg_path.dset.root_LOCAL
@@ -183,7 +210,10 @@ def print_dataset_info(datasets):
     print('Categories:\t{}'.format(len(train_dataset.classes)))
     print('Training:\t{}'.format(len(train_dataset)))
     print('Validation:\t{}'.format(len(val_dataset)))
-    print('Test:\t\t{}'.format(len(test_dataset)))
+    if test_dataset is None:
+        print('Test:\t\tNo labeled test split; validation only')
+    else:
+        print('Test:\t\t{}'.format(len(test_dataset)))
     print('=========================')
 
 
