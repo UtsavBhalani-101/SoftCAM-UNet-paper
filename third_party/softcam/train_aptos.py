@@ -245,7 +245,7 @@ def mixup_criterion(criterion, pred, y_a, y_b, lam):
 # METRICS
 # =============================================================================
 def compute_all_metrics(preds, targets, num_classes=5):
-    """Compute QWK, Confusion Matrix, Accuracy, AUC (per-class + macro)"""
+    """Compute grading metrics, including per-grade and macro classification Dice."""
     preds_np = preds.cpu().numpy()
     targets_np = targets.cpu().numpy()
     pred_labels = np.argmax(preds_np, axis=1)
@@ -255,6 +255,16 @@ def compute_all_metrics(preds, targets, num_classes=5):
     
     # Confusion Matrix
     cm = confusion_matrix(targets_np, pred_labels, labels=list(range(num_classes)))
+
+    # Multiclass grade-classification Dice (equivalent to per-class F1).
+    # APTOS has grade labels rather than lesion masks, so this is not lesion Dice.
+    true_positive = np.diag(cm).astype(float)
+    dice_denominator = 2 * true_positive + (cm.sum(axis=0) - true_positive) + (cm.sum(axis=1) - true_positive)
+    dice_per_class = np.divide(
+        2 * true_positive, dice_denominator,
+        out=np.zeros_like(true_positive), where=dice_denominator > 0,
+    )
+    dice_macro = float(np.mean(dice_per_class))
     
     # Accuracy
     acc = (pred_labels == targets_np).mean()
@@ -276,6 +286,8 @@ def compute_all_metrics(preds, targets, num_classes=5):
     return {
         'qwk': qwk,
         'confusion_matrix': cm,
+        'dice_per_class': dice_per_class,
+        'dice_macro': dice_macro,
         'accuracy': acc,
         'accuracy_per_class': acc_per_class,
         'accuracy_macro': acc_macro,
@@ -332,7 +344,8 @@ def print_epoch_summary(epoch, secs, lr, train_loss, val_loss, train_eval_metric
     train_n = f'train(eval, {train_eval_n} imgs): ' if train_eval_n else 'train(eval): '
     print(
         f'{train_n}qwk {fmt_score(train_eval_metrics["qwk"], 2)} acc {fmt_score(train_eval_metrics["accuracy"], 2)}'
-        f' | val: qwk {fmt_score(val_metrics["qwk"], 4)} acc {fmt_score(val_metrics["accuracy"], 4)} auc {fmt_score(val_metrics["auc_macro"], 4)}'
+        f' | val: qwk {fmt_score(val_metrics["qwk"], 4)} acc {fmt_score(val_metrics["accuracy"], 4)}'
+        f' dice {fmt_score(val_metrics["dice_macro"], 4)} auc {fmt_score(val_metrics["auc_macro"], 4)}'
     )
     # Recall by grade and predicted counts
     cm = val_metrics['confusion_matrix']
@@ -628,6 +641,7 @@ def wandb_log_epoch(run, epoch, lr, secs, train_loss, val_loss,
         'train_eval/auc_macro': train_eval_metrics['auc_macro'],
         'val/qwk': val_metrics['qwk'],
         'val/accuracy': val_metrics['accuracy'],
+        'val/dice_macro': val_metrics['dice_macro'],
         'val/loss': val_metrics['loss'],
         'val/auc_macro': val_metrics['auc_macro'],
         'val/kappa': val_metrics['kappa'],
@@ -635,6 +649,7 @@ def wandb_log_epoch(run, epoch, lr, secs, train_loss, val_loss,
     for grade in range(num_classes):
         payload[f'val/recall_grade_{grade}'] = float(recall[grade])
         payload[f'val/pred_count_grade_{grade}'] = int(pred_counts[grade])
+        payload[f'val/classification_dice_grade_{grade}'] = float(val_metrics['dice_per_class'][grade])
     map_stats = val_metrics.get('map_stats')
     if map_stats is not None:
         n = max(1, map_stats['n'])
@@ -1100,7 +1115,8 @@ def main():
     # Final validation with best model
     print('\n=== Final Evaluation (Best Model) ===')
     final_metrics = evaluate(cfg, model, val_loader, criterion)
-    print(f"FINAL: QWK={final_metrics['qwk']:.4f}, Acc={final_metrics['accuracy']:.4f}, AUC={final_metrics['auc_macro']:.4f}")
+    print(f"FINAL: QWK={final_metrics['qwk']:.4f}, Acc={final_metrics['accuracy']:.4f}, Dice={final_metrics['dice_macro']:.4f}, AUC={final_metrics['auc_macro']:.4f}")
+    print(f"Per-grade classification Dice: {_fmt_list(final_metrics['dice_per_class'], 4)}")
     print(f"Confusion Matrix:\n{final_metrics['confusion_matrix']}")
     
     # Generate heatmaps with best model

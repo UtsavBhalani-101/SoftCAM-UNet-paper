@@ -98,7 +98,57 @@ not retrain the model. The BHSD archive is stored outside this checkout and
 has not yet been prepared or evaluated. See `docs/data_setup.md` for its
 layout, label IDs, and commands.
 
-The APTOS trainers currently expose classification metrics; top-k localization
+The SoftCAM APTOS-to-DDR runner trains for 20 epochs by default, saves the
+checkpoint and training artifacts, then evaluates the SoftCAM grade-evidence
+maps against DDR's lesion masks:
+
+```bash
+python scripts/run_softcam_aptos_ddr.py \
+  --aptos-root /path/to/aptos \
+  --ddr-root /path/to/ddr \
+  --output results/softcam_aptos_ddr/run_01 \
+  --epochs 20 --batch-size 16 --val-batch-size 16 \
+  --workers 4 --img-size 512 --seed 42
+```
+
+Its primary score is macro image-level Dice against the union of the four
+available DDR lesion masks. Each image's evidence map is divided by its maximum
+and thresholded at 0.5 by default; the same threshold is used for every model.
+If `--ddr-root` is omitted in Kaggle, the runner searches mounted top-level
+input folders for DDR masks.
+SoftCAM's maps represent DR grades, not lesion types, so this measures
+any-lesion evidence localization, not lesion-type classification or DDR
+grading accuracy. The APTOS trainer also reports per-grade and macro
+classification Dice from the grade labels; that is a grading metric, not lesion
+Dice. To train and evaluate as separate invocations, pass `--train-only`
+during training, then pass `--checkpoint /path/to/best_model.pt` for DDR
+evaluation. The DDR data remains evaluation-only; do not tune the model or its
+score on these masks when reporting the held-out comparison.
+
+On two Kaggle GPUs, batch size 16 is passed per GPU and gives global batch 32,
+matching the completed SoftCAM APTOS baseline. The run writes
+`ddr_lesion_metrics.json`, `ddr_lesion_per_image.csv`, and
+`ddr_lesion_summary.md`, and adds the evaluation to `metrics.json`.
+
+## Sparse Activation APTOS baseline
+
+Run the two-GPU smoke pass before full training, then rerun without `--smoke`:
+
+```bash
+python scripts/run_sparse_activation_baseline.py --smoke
+python scripts/run_sparse_activation_baseline.py
+```
+
+The launcher uses DDP, 512-pixel inputs, 20 epochs, target global batch 32,
+seed 42, and four workers. It processes four images per GPU and accumulates
+gradients to preserve the target batch (8 per GPU with two accumulation
+steps on 2xT4). Outputs use the same run-folder schema
+as the other APTOS baselines (`config.json`, `metrics.json`, `logs/train.md`,
+`figures/`, checkpoints, TensorBoard events, and CSV summaries). The original
+BagNet33 ImageNet checkpoint endpoint is unavailable, so this config currently
+trains from random initialization; record that when comparing results.
+
+The APTOS trainers otherwise expose classification metrics; top-k localization
 and faithfulness still need evaluation code and annotations. BHSD subtype Dice
 has a separate evaluator; the available BHSD masks still need preprocessing
 and evaluation.

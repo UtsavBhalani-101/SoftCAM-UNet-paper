@@ -1,10 +1,14 @@
 import os
+import math
+from contextlib import nullcontext
 import torch
+import torch.distributed as dist
 import pandas as pd
 import torchvision
 import torch.nn as nn
 from tqdm import tqdm
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, DistributedSampler
+from torch.nn.parallel import DistributedDataParallel
 
 from datetime import datetime
 
@@ -40,14 +44,19 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
     # start training
     model.train()
 
+    distributed = dist.is_available() and dist.is_initialized()
+    rank = dist.get_rank() if distributed else 0
+    is_main = rank == 0
+    bare_model = model.module if isinstance(model, DistributedDataParallel) else model
+
     if 'bagnet' in cfg.train.network:
         print('BagNet version: ', cfg.train.version)
         print('Training BagNet {} with spasity constraint: {}'.format(cfg.train.version, cfg.train.sparsity))
         if cfg.train.sparsity: # this define how to get the activation for regularization/sparsity
             if cfg.train.version == 'v2': # get the output of a given layer
-                model.conv2.register_forward_hook(get_activation('avgpool', version='v2'))
+                bare_model.conv2.register_forward_hook(get_activation('avgpool', version='v2'))
             else: # how to get the input of the FC layer to regularize on it
-                model.fc.register_forward_hook(get_activation('avgpool', version='v1'))
+                bare_model.fc.register_forward_hook(get_activation('avgpool', version='v1'))
 
     max_indicator, max_bin_indicator, max_auc, max_sens, max_spe, max_pre = -1, -1, -1, -1, -1, -1
     min_loss_indicator = 10
@@ -63,10 +72,18 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
     # epoch reg saving
     e_CE_loss, e_reg, e_l1_reg = [], [], []
 
+    micro_batch_size = int(getattr(cfg.train, 'micro_batch_size', cfg.train.batch_size))
+    world_size = dist.get_world_size() if distributed else 1
+    accumulation_steps = max(1, math.ceil(cfg.train.batch_size / (micro_batch_size * world_size)))
+    amp_enabled = bool(getattr(cfg.train, 'amp', False)) and torch.device(device).type == 'cuda'
+    scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
+
     for epoch in range(1, cfg.train.epochs + 1):
         # resampling weight update
         if weighted_sampler:
             weighted_sampler.step()
+        elif isinstance(train_loader.sampler, DistributedSampler):
+            train_loader.sampler.set_epoch(epoch)
 
         # update loss weights
         if loss_weight_scheduler:
@@ -81,39 +98,54 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
         avg_epoch_l1_reg, avg_act_map, avg_CE_loss = 0, 0, 0
 
         estimator.reset()
-        progress = tqdm(enumerate(train_loader))
+        progress = tqdm(enumerate(train_loader), disable=not is_main)
+        optimizer.zero_grad(set_to_none=True)
         for step, train_data in progress:
             X, y = train_data
             X, y = X.to(device), y.to(device)
             y = select_target_type(y, cfg.train.criterion)
 
-            # forward
-            y_pred = model(X)
+            accumulation_slot = step % accumulation_steps
+            group_start = step - accumulation_slot
+            group_size = min(accumulation_steps, len(train_loader) - group_start)
+            sync_now = accumulation_slot + 1 == group_size
+            sync_context = model.no_sync() if distributed and not sync_now else nullcontext()
 
-            if cfg.train.sparsity:
-                linear_fts = activation['avgpool']
-                sparsity_constraint = torch.norm(linear_fts[0], 1) # l1_norm
+            with sync_context:
+                with torch.autocast(
+                    device_type='cuda', dtype=torch.float16, enabled=amp_enabled
+                ):
+                    y_pred = model(X)
 
-                # batch loss
-                if cfg.train.batch_reg_record:
-                    l = loss_function(y_pred, y); epoch_CE_loss += l.item(); CE_loss.append(l.item())
-                    avg_CE_loss = epoch_CE_loss / (step +1)  
-                    
-                    l1_reg.append(sparsity_constraint.item()); epoch_act_map += sparsity_constraint.item()
-                    avg_act_map = epoch_act_map / (step +1)
+                    if cfg.train.sparsity:
+                        linear_fts = activation['avgpool']
+                        # Accumulate the activation penalty in fp32 under AMP;
+                        # summing a large fp16 map can overflow before scaling.
+                        sparsity_constraint = torch.norm(linear_fts[0].float(), 1) # l1_norm
 
-                    reg_ = cfg.train.lambda_l1 * sparsity_constraint; reg.append(reg_.item())     
-                    epoch_l1_reg += reg_.item()
-                    avg_epoch_l1_reg = epoch_l1_reg / (step +1)       
+                        # batch loss
+                        if cfg.train.batch_reg_record:
+                            l = loss_function(y_pred, y); epoch_CE_loss += l.item(); CE_loss.append(l.item())
+                            avg_CE_loss = epoch_CE_loss / (step +1)
 
-                loss = loss_function(y_pred, y) + (cfg.train.lambda_l1 * sparsity_constraint) 
-            else:
-                loss = loss_function(y_pred, y)
+                            l1_reg.append(sparsity_constraint.item()); epoch_act_map += sparsity_constraint.item()
+                            avg_act_map = epoch_act_map / (step +1)
 
-            # backward
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+                            reg_ = cfg.train.lambda_l1 * sparsity_constraint; reg.append(reg_.item())
+                            epoch_l1_reg += reg_.item()
+                            avg_epoch_l1_reg = epoch_l1_reg / (step +1)
+
+                        loss = loss_function(y_pred, y) + (cfg.train.lambda_l1 * sparsity_constraint)
+                    else:
+                        loss = loss_function(y_pred, y)
+
+                    scaled_loss = loss / group_size
+                scaler.scale(scaled_loss).backward()
+
+            if sync_now:
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
 
             # metrics
             epoch_loss += loss.item()
@@ -136,6 +168,28 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
                 progress.set_description(
                     'epoch: [{} / {}], loss: {:.6f}, acc: {:.4f}, kappa: {:.4f}, bin_acc: {:.4f}'
                     .format(epoch, cfg.train.epochs, avg_loss, avg_acc, avg_kappa, avg_bin_acc) )
+
+        if distributed:
+            # Aggregate training confusion counts so epoch metrics describe the
+            # full training split, not only rank 0's shard.
+            confusion = torch.as_tensor(estimator.conf_mat, device=device, dtype=torch.int64)
+            dist.all_reduce(confusion, op=dist.ReduceOp.SUM)
+            estimator.conf_mat = confusion.cpu().numpy()
+            bin_confusion = torch.as_tensor(estimator.bin_conf_mat, device=device, dtype=torch.int64)
+            dist.all_reduce(bin_confusion, op=dist.ReduceOp.SUM)
+            estimator.bin_conf_mat = bin_confusion.cpu().numpy()
+            estimator.correct = int(estimator.conf_mat.trace())
+            estimator.bin_correct = int(estimator.bin_conf_mat.trace())
+            estimator.num_samples = int(estimator.conf_mat.sum())
+            avg_acc, avg_bin_acc = estimator.get_accuracy(6)
+            if not cfg.data.binary:
+                avg_kappa = estimator.get_kappa(6)
+
+            epoch_values = torch.tensor(
+                [epoch_loss, float(len(train_loader))], device=device, dtype=torch.float64
+            )
+            dist.all_reduce(epoch_values, op=dist.ReduceOp.SUM)
+            avg_loss = (epoch_values[0] / epoch_values[1]).item()
         
         # Binary metrics: after a complete epoch
         if cfg.data.binary:
@@ -148,7 +202,7 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
             #progress.set_description(message.format('Training', epoch, cfg.train.epochs, avg_loss, avg_acc, t_auc, t_auprc))
             print(message.format('Training', epoch, cfg.train.epochs, avg_loss, avg_acc, t_auc, t_auprc))
 
-        if cfg.train.sparsity: # batch records
+        if cfg.train.sparsity and is_main: # batch records are rank-0 shard diagnostics
             df2 = pd.DataFrame({'epoch_loss': CE_loss, 'epoch_reg': l1_reg, 'epoch_l1_reg': reg})
             df2.to_csv(os.path.join(save_path, 'summarize_epoch.csv'), index=False)
 
@@ -216,48 +270,56 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
             if indicator > max_indicator:
                 print('save the best model. \n Epoch: {}, acc. {} \n'.format(epoch, indicator))
                 #save_weights(model, os.path.join(cfg.base.save_path, 'best_validation_weights_epoch{}_acc_{}.pt'.format(epoch, indicator)))
-                save_weights(model, os.path.join(save_path, 'best_validation_weights_acc.pt'))                
+                if is_main:
+                    save_weights(model, os.path.join(save_path, 'best_validation_weights_acc.pt'))
                 max_indicator = indicator
                 #print_msg('Best in validation set. Model save at {}'.format(save_path))
 
             if (bin_indicator > max_bin_indicator) and (not cfg.data.binary):
                 print('save the best model. Epoch: \n {}, bin. acc. {} \n'.format(epoch, bin_indicator))
                 #save_weights(model, os.path.join(cfg.base.save_path, 'best_validation_weights_epoch{}_acc_{}.pt'.format(epoch, indicator)))
-                save_weights(model, os.path.join(save_path, 'best_validation_weights_bin_acc.pt'))                
+                if is_main:
+                    save_weights(model, os.path.join(save_path, 'best_validation_weights_bin_acc.pt'))
                 max_bin_indicator = bin_indicator
                 #print_msg('Best in validation set. Model save at {}'.format(save_path))
 
             if min_loss_indicator > loss_:
                 print('save the best model based on loss. \n Epoch: {}, loss. {} \n'.format(epoch, loss_))
-                save_weights(model, os.path.join(save_path, 'best_validation_weights_loss.pt'))
+                if is_main:
+                    save_weights(model, os.path.join(save_path, 'best_validation_weights_loss.pt'))
                 min_loss_indicator = loss_
                 #print_msg('Best in validation set on the loss. Model save at {}'.format(save_path))
 
             if cfg.data.binary:
                 if v_auc > max_auc:
                     print('save the best model based on the best AUC. \n Epoch: {}, AUC. {} \n'.format(epoch, v_auc))
-                    save_weights(model, os.path.join(save_path, 'best_validation_weights_auc.pt'))
+                    if is_main:
+                        save_weights(model, os.path.join(save_path, 'best_validation_weights_auc.pt'))
                     max_auc = v_auc
 
                 if v_sens > max_sens:
                     print('save the best model based on the best Sensitivity. \n Epoch: {}, Sensitivity. {} \n'.format(epoch, v_sens))
-                    save_weights(model, os.path.join(save_path, 'best_validation_weights_sens.pt'))
+                    if is_main:
+                        save_weights(model, os.path.join(save_path, 'best_validation_weights_sens.pt'))
                     max_sens = v_sens
 
                 if v_spec > max_spe:
                     print('save the best model based on the best Specificity. \n Epoch: {}, Specificity. {} \n'.format(epoch, v_spec))
-                    save_weights(model, os.path.join(save_path, 'best_validation_weights_spec.pt'))
+                    if is_main:
+                        save_weights(model, os.path.join(save_path, 'best_validation_weights_spec.pt'))
                     max_spe = v_spec
 
                 if v_prec > max_pre:
                     print('save the best model based on the best Precision. \n Epoch: {}, Precision. {} \n'.format(epoch, v_prec))
-                    save_weights(model, os.path.join(save_path, 'best_validation_weights_prec.pt'))
+                    if is_main:
+                        save_weights(model, os.path.join(save_path, 'best_validation_weights_prec.pt'))
                     max_pre = v_prec
             else:
                 # save model                
                 if kappa > kappa_indicator:
                     print('save the best model based on Kappa. Epoch: {}, kappa. {}'.format(epoch, kappa))
-                    save_weights(model, os.path.join(save_path, 'best_validation_weights_kappa.pt'))
+                    if is_main:
+                        save_weights(model, os.path.join(save_path, 'best_validation_weights_kappa.pt'))
                     kappa_indicator = kappa
                     print_msg('Best in validation set on the kappa. Model save at {}'.format(save_path))
 
@@ -300,6 +362,9 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
                 logger.add_scalar('training kappa', avg_kappa, epoch)
                 train_kappa.append(avg_kappa)
 
+        if distributed:
+            dist.barrier()
+
             #logger.flush()
 
         train_loss.append(avg_loss); train_acc.append(avg_acc); 
@@ -330,10 +395,12 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
             df['l1_reg'] =  e_reg
             df['l1_lambda_reg'] =  e_l1_reg
         
-        df.to_csv(os.path.join(save_path, 'summarize.csv'), index=False)
+        if is_main:
+            df.to_csv(os.path.join(save_path, 'summarize.csv'), index=False)
 
     # save final model
-    save_weights(model, os.path.join(save_path, 'final_weights.pt'))
+    if is_main:
+        save_weights(model, os.path.join(save_path, 'final_weights.pt'))
     #save_weights(best_model, os.path.join(cfg.base.save_path, 'final_best_weights.pt'))
     if logger:
         logger.close()   
@@ -342,17 +409,17 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None):
     print(mess.format(max_indicator, bin_indicator, max_auc, max_spe, max_sens, max_pre, min_loss_indicator)) 
 
 def evaluate(cfg, model, checkpoint, test_dataset, estimator, type_ds):
-    weights = torch.load(checkpoint)
+    weights = torch.load(checkpoint, map_location='cpu')
     loss = nn.CrossEntropyLoss()
     
-    if isinstance(model, torch.nn.DataParallel):
+    if isinstance(model, (torch.nn.DataParallel, DistributedDataParallel)):
         model.module.load_state_dict(weights, strict=True)
     else:
         model.load_state_dict(weights, strict=True)
     
     test_loader = DataLoader(
         test_dataset,
-        batch_size=cfg.train.batch_size,
+        batch_size=int(getattr(cfg.train, 'micro_batch_size', cfg.train.batch_size)),
         num_workers=cfg.train.num_workers,
         shuffle=False,
         pin_memory=cfg.train.pin_memory
@@ -377,6 +444,12 @@ def evaluate(cfg, model, checkpoint, test_dataset, estimator, type_ds):
         print('binary acc.: {}'.format(estimator.get_accuracy(6)[1]))
         print('kappa: {}'.format(estimator.get_kappa(6)))
         print(estimator.conf_mat)
+        return {
+            'qwk': float(estimator.get_kappa()),
+            'accuracy': float(estimator.get_accuracy()[0]),
+            'macro_auc': estimator.get_macro_auc(),
+            'confusion_matrix': estimator.conf_mat.tolist(),
+        }
     #print('========================================')
 
 
@@ -446,14 +519,26 @@ def initialize_sampler(cfg, train_dataset):
 
 # define data loader
 def initialize_dataloader(cfg, train_dataset, val_dataset, weighted_sampler):
-    batch_size = cfg.train.batch_size
+    batch_size = int(getattr(cfg.train, 'micro_batch_size', cfg.train.batch_size))
     num_workers = cfg.train.num_workers
     pin_memory = cfg.train.pin_memory
+    distributed_sampler = None
+    if dist.is_available() and dist.is_initialized():
+        if weighted_sampler is not None:
+            raise ValueError('Distributed sparse-activation training currently requires instance_balanced sampling.')
+        distributed_sampler = DistributedSampler(
+            train_dataset,
+            num_replicas=dist.get_world_size(),
+            rank=dist.get_rank(),
+            shuffle=True,
+            seed=int(cfg.base.random_seed),
+            drop_last=False,
+        )
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
-        shuffle=(weighted_sampler is None),
-        sampler=weighted_sampler,
+        shuffle=(weighted_sampler is None and distributed_sampler is None),
+        sampler=distributed_sampler if distributed_sampler is not None else weighted_sampler,
         num_workers=num_workers,
         drop_last=True,
         pin_memory=pin_memory

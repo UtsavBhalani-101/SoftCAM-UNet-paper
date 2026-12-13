@@ -1,6 +1,7 @@
 import os
 import yaml
 import torch
+import torch.distributed as dist
 import shutil
 import socket
 import argparse
@@ -47,16 +48,28 @@ def parse_config():
         default=False,
         help='Print details of configs.'
     )
+    parser.add_argument('--smoke', action='store_true', help='Run a one-epoch distributed smoke pass on small APTOS subsets.')
     args = parser.parse_args()
     return args
 
 def load_save_paths(cfg):
+    run_dir = os.environ.get('MICCAI_SPARSE_RUN_DIR')
+    if run_dir:
+        return munchify({
+            'model': os.path.join(run_dir, 'checkpoints'),
+            'logger': os.path.join(run_dir, 'tensorboard'),
+        })
     configured = getattr(cfg, 'save_paths', None)
     configured_model = getattr(configured, 'model', None) if configured else None
     configured_logger = getattr(configured, 'logger', None) if configured else None
     if configured_model and configured_logger:
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-        timestamp_str = datetime.now().strftime('%Y%m%d-%H%M%S')
+        if dist.is_available() and dist.is_initialized():
+            shared = [datetime.now().strftime('%Y%m%d-%H%M%S') if dist.get_rank() == 0 else None]
+            dist.broadcast_object_list(shared, src=0)
+            timestamp_str = shared[0]
+        else:
+            timestamp_str = datetime.now().strftime('%Y%m%d-%H%M%S')
 
         def resolve_output(path):
             path = os.path.expandvars(os.path.expanduser(path))
@@ -170,7 +183,7 @@ def mean_and_std(train_dataset, batch_size, num_workers):
 
 
 def save_weights(model, save_path):
-    if isinstance(model, torch.nn.DataParallel):
+    if isinstance(model, (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel)):
         state_dict = model.module.state_dict()
     else:
         state_dict = model.state_dict()

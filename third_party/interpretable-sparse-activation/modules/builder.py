@@ -1,5 +1,7 @@
 import torch
 import torch.nn as nn
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
 from torchvision import models
 import bagnets.pytorchnet
 
@@ -24,10 +26,15 @@ def generate_model(cfg):
         model.load_state_dict(weights, strict=True)
         print_msg('Load weights form {}'.format(cfg.train.checkpoint))
 
-    if cfg.base.device == 'cuda' and torch.cuda.device_count() > 1:
-        model = nn.DataParallel(model)
-    
     model = model.to(cfg.base.device)
+    if dist.is_available() and dist.is_initialized():
+        model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
+        model = DistributedDataParallel(
+            model,
+            device_ids=[cfg.base.device.index],
+            output_device=cfg.base.device.index,
+            broadcast_buffers=True,
+        )
     return model
 
 
@@ -113,4 +120,4 @@ class Bagnet_v2(nn.Module):
         self.avgpool = nn.AvgPool2d(kernel_size=(n, m), stride=(1,1), padding=0)
         x = self.avgpool(x)
         out = x.view(x.shape[0], -1)
-        return out     
+        return out

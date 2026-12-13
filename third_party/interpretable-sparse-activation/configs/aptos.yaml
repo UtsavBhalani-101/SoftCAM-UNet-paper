@@ -1,4 +1,4 @@
-# APTOS 2019: one-epoch smoke run using sparse-activation BagNet v2.
+# APTOS 2019: full baseline-matched run using sparse-activation BagNet v2.
 # Set MICCAI_DATA_ROOT to the folder containing train.csv and train_images/.
 base:
   dataset: aptos
@@ -10,8 +10,8 @@ base:
   sample: 0
 
 save_paths:
-  model: Outputs/aptos_smoke/models
-  logger: Outputs/aptos_smoke/logs
+  model: Outputs/aptos/models
+  logger: Outputs/aptos/tensorboard
 
 aptos:
   train_csv: train.csv
@@ -53,11 +53,13 @@ train:
   version: v2
   sparsity: true
   batch_reg_record: true
-  pretrained: false
+  pretrained: false # BagNet author's ImageNet checkpoint URL currently returns HTTP 410.
   checkpoint: null
-  epochs: 1
-  batch_size: 4
-  num_workers: 2
+  epochs: 20
+  batch_size: 32 # target effective global batch, matched to SoftCAM/SegRDNet
+  micro_batch_size: 8 # per GPU under AMP; accumulation preserves effective batch 32 on 2xT4
+  amp: true
+  num_workers: 4
   criterion: cross_entropy
   loss_weight: null
   loss_weight_decay_rate: 0
@@ -105,7 +107,7 @@ scheduler_args:
     threshold: 0.0001
     eps: 0.00001
   clipped_cosine:
-    T_max: 1
+    T_max: 20
     min_lr: 0.0001
 
 data_augmentation_args:

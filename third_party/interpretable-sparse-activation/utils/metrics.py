@@ -2,7 +2,7 @@ import torch
 import numpy as np
 #from scipy.special import logsumexp
 
-from sklearn.metrics import roc_curve, auc, precision_recall_curve, recall_score, precision_score, confusion_matrix
+from sklearn.metrics import roc_curve, auc, precision_recall_curve, recall_score, precision_score, confusion_matrix, roc_auc_score
 
 class Estimator():
     def __init__(self, cfg, thresholds=None):
@@ -22,6 +22,9 @@ class Estimator():
         if self.cfg.data.binary:
             self.bin_prediction.append(predictions.detach())
             self.onset_target.append(targets.detach())
+        else:
+            self.multiclass_prediction.append(torch.softmax(predictions.detach(), dim=1))
+            self.multiclass_target.append(targets.detach())
 
         predictions = self.to_prediction(predictions)
         bin_prediction = (predictions >= self.cfg.data.threshold).long()
@@ -89,6 +92,20 @@ class Estimator():
         bin_acc = bin_acc if digits == -1 else round(bin_acc, digits)
         return acc, bin_acc
 
+    def get_macro_auc(self):
+        """Return macro one-vs-rest ROC AUC for the multiclass grading task."""
+        if self.cfg.data.binary or not self.multiclass_target:
+            return None
+        y_true = torch.cat(self.multiclass_target).numpy()
+        y_prob = torch.cat(self.multiclass_prediction).numpy()
+        class_aucs = []
+        for class_index in range(self.num_classes):
+            binary_target = (y_true == class_index).astype(np.int64)
+            if binary_target.min() == binary_target.max():
+                continue
+            class_aucs.append(roc_auc_score(binary_target, y_prob[:, class_index]))
+        return float(np.mean(class_aucs)) if class_aucs else None
+
     def get_kappa(self, digits=-1):
         kappa = quadratic_weighted_kappa(self.conf_mat)
         kappa = kappa if digits == -1 else round(kappa, digits)
@@ -103,6 +120,8 @@ class Estimator():
         self.bin_conf_mat = np.zeros((2, 2), dtype=int)
         self.bin_prediction = [] # for AUC, ROC, AUPRC
         self.onset_target = []   # for AUC, ROC, AUPRC
+        self.multiclass_prediction = []
+        self.multiclass_target = []
 
     def to_prediction(self, predictions):
         if self.criterion in ['cross_entropy', 'focal_loss', 'kappa_loss']:

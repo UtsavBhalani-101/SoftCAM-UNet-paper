@@ -36,14 +36,23 @@ def prepare_run(run_dir: Path, config: dict[str, Any]) -> Path:
 
 def write_metrics(run_dir: Path, model: str, return_code: int, output: str) -> dict[str, Any]:
     final_match = re.search(
-        r"FINAL:\s*QWK=([0-9.eE+-]+),\s*Acc=([0-9.eE+-]+),\s*AUC=([0-9.eE+-]+)",
+        r"FINAL:\s*QWK=(?P<qwk>[0-9.eE+-]+),\s*Acc=(?P<accuracy>[0-9.eE+-]+),"
+        r"(?:\s*Dice=(?P<dice>[0-9.eE+-]+),)?\s*AUC=(?P<auc>[0-9.eE+-]+)",
         output,
     )
+    dice_by_grade_match = re.findall(r"Per-grade classification Dice:\s*\[([^\]]+)\]", output)
     best_match = re.findall(r"Best validation QWK:\s*([0-9.eE+-]+)\s+at epoch\s+(\d+)", output)
     final = {
-        "qwk": float(final_match.group(1)) if final_match else None,
-        "accuracy": float(final_match.group(2)) if final_match else None,
-        "macro_auc": float(final_match.group(3)) if final_match else None,
+        "qwk": float(final_match.group("qwk")) if final_match else None,
+        "accuracy": float(final_match.group("accuracy")) if final_match else None,
+        "classification_dice_macro": (
+            float(final_match.group("dice")) if final_match and final_match.group("dice") else None
+        ),
+        "classification_dice_per_grade": (
+            [float(value) for value in dice_by_grade_match[-1].split()]
+            if dice_by_grade_match else None
+        ),
+        "macro_auc": float(final_match.group("auc")) if final_match else None,
     }
     metrics: dict[str, Any] = {
         "schema_version": 1,

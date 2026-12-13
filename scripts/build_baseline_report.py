@@ -99,7 +99,7 @@ def aptos_rows(prior: dict[str, Any], runs: list[dict[str, Any]]) -> list[str]:
     rows = []
     for run in prior.get("runs", []):
         metrics = run.get("metrics", {})
-        for metric in ("qwk", "accuracy", "macro_auc"):
+        for metric in ("qwk", "accuracy", "classification_dice_macro", "macro_auc"):
             rows.append(
                 f"| {run.get('model', '')} | prior APTOS validation | {metric} | "
                 f"{fmt(metrics.get(metric))} | {run.get('seed', '')} | "
@@ -111,7 +111,7 @@ def aptos_rows(prior: dict[str, Any], runs: list[dict[str, Any]]) -> list[str]:
         if config.get("comparison_task") != "aptos_validation":
             continue
         checkpoint = nested(metrics, ["validation", "final_checkpoint"]) or {}
-        for metric in ("qwk", "accuracy", "macro_auc"):
+        for metric in ("qwk", "accuracy", "classification_dice_macro", "macro_auc"):
             rows.append(
                 f"| {metrics.get('model', '')} | new APTOS validation | {metric} | "
                 f"{fmt(checkpoint.get(metric))} | {config.get('seed', '')} | "
