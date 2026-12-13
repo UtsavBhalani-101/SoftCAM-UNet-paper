@@ -56,7 +56,7 @@ train:
   pretrained: false
   checkpoint: null
   epochs: 1
-  batch_size: 8
+  batch_size: 4
   num_workers: 2
   criterion: cross_entropy
   loss_weight: null
