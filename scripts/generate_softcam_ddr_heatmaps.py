@@ -47,7 +47,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--network", default="resnet50")
     parser.add_argument("--img-size", type=int, default=512,
                         help="Training input size; overridden by checkpoint metadata when available")
-    parser.add_argument("--n-images", type=int, default=6)
+    parser.add_argument("--n-images", type=int, default=6,
+                        help="Images to save; with --cover-all-grades, this is the maximum per predicted grade")
+    parser.add_argument("--cover-all-grades", action="store_true",
+                        help="Stratify examples across predicted grades 0-4; requires a first inference pass over DDR")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-side", type=int, default=1200,
                         help="Maximum output panel width/height in pixels")
@@ -131,6 +134,18 @@ def add_title(image: np.ndarray, title: str) -> np.ndarray:
     return result
 
 
+def predict_grade(model, transform, image_path: str, device: torch.device) -> int:
+    with Image.open(image_path) as source:
+        input_tensor = transform(source.convert("RGB")).unsqueeze(0).to(device)
+    output = model(input_tensor)
+    if not isinstance(output, (tuple, list)) or len(output) < 2:
+        raise RuntimeError("Model did not return logits and spatial evidence maps.")
+    logits, evidence = output[0], output[1]
+    if evidence.ndim != 4 or evidence.shape[1] != 5:
+        raise RuntimeError(f"Expected [1, 5, h, w] evidence maps; got {tuple(evidence.shape)}")
+    return int(logits.argmax(dim=1).item())
+
+
 @torch.inference_mode()
 def main() -> int:
     args = parse_args()
@@ -151,28 +166,55 @@ def main() -> int:
             per_image_masks.setdefault(image_id, []).extend(paths)
 
     transform = get_transforms(img_size=img_size, mode="val")
-    examples = []
+    candidates = []
     for image_id in sorted(per_image_masks):
         image_path = find_image_for(image_id, layout["image_dirs"])
         if image_path is None:
             continue
         with Image.open(image_path) as source:
-            original = np.asarray(source.convert("RGB"))
-        gt_mask = union_mask(per_image_masks[image_id], original.shape[:2])
+            original_size = (source.height, source.width)
+        gt_mask = union_mask(per_image_masks[image_id], original_size)
         if gt_mask.any():
-            examples.append((image_id, image_path, original, gt_mask))
+            candidates.append((image_id, image_path, per_image_masks[image_id]))
 
-    if not examples:
+    if not candidates:
         raise RuntimeError("No matched DDR fundus images with positive lesion-mask pixels were found.")
-    random.Random(args.seed).shuffle(examples)
-    examples = examples[:args.n_images]
+
+    if args.cover_all_grades:
+        by_predicted_grade: dict[int, list[tuple[str, str, list[str]]]] = {
+            grade: [] for grade in range(5)
+        }
+        for index, candidate in enumerate(candidates, start=1):
+            image_id, image_path, _ = candidate
+            grade = predict_grade(model, transform, image_path, device)
+            by_predicted_grade[grade].append(candidate)
+            if index % 100 == 0 or index == len(candidates):
+                print(f"Grade selection inference: {index}/{len(candidates)} annotated images")
+        rng = random.Random(args.seed)
+        selected: list[tuple[int, tuple[str, str, list[str]]]] = []
+        for grade in range(5):
+            grade_candidates = by_predicted_grade[grade]
+            rng.shuffle(grade_candidates)
+            selected.extend((grade, item) for item in grade_candidates[:args.n_images])
+        print("Eligible DDR images by predicted grade:", {
+            grade: len(by_predicted_grade[grade]) for grade in range(5)
+        })
+        print("Selected images by predicted grade:", {
+            grade: min(len(by_predicted_grade[grade]), args.n_images) for grade in range(5)
+        })
+    else:
+        random.Random(args.seed).shuffle(candidates)
+        selected = [(None, item) for item in candidates[:args.n_images]]
 
     overlay_dir = out_dir / "overlays"
     overlay_dir.mkdir(parents=True, exist_ok=True)
     rows = []
-    for image_id, image_path, original, gt_mask in examples:
+    for expected_grade, (image_id, image_path, image_mask_paths) in selected:
         with Image.open(image_path) as source:
-            input_tensor = transform(source.convert("RGB")).unsqueeze(0).to(device)
+            image = source.convert("RGB")
+            original = np.asarray(image)
+            input_tensor = transform(image).unsqueeze(0).to(device)
+        gt_mask = union_mask(image_mask_paths, original.shape[:2])
         output = model(input_tensor)
         if not isinstance(output, (tuple, list)) or len(output) < 2:
             raise RuntimeError("Model did not return logits and spatial evidence maps.")
@@ -183,6 +225,10 @@ def main() -> int:
         # The heatmap is model-only: use the predicted grade's channel and its
         # positive evidence. DDR masks are only drawn afterward as an outline.
         predicted_grade = int(logits.argmax(dim=1).item())
+        if expected_grade is not None and predicted_grade != expected_grade:
+            raise RuntimeError(
+                f"Model prediction changed for {image_id}: {expected_grade} vs {predicted_grade}"
+            )
         heatmap = F.relu(evidence[0, predicted_grade]).unsqueeze(0).unsqueeze(0)
         heatmap = F.interpolate(
             heatmap, size=original.shape[:2], mode="bilinear", align_corners=False
@@ -222,7 +268,7 @@ def main() -> int:
             "image_path": image_path,
             "predicted_grade": predicted_grade,
             "channel_rule": "predicted grade channel; ReLU positive evidence",
-            "mask_count": len(per_image_masks[image_id]),
+            "mask_count": len(image_mask_paths),
             "mask_positive_pixels": int(gt_mask.sum()),
             "visualization": str(output_path),
         })
@@ -234,6 +280,8 @@ def main() -> int:
         writer.writerows(rows)
     print(f"Generated {len(rows)} DDR heatmap overlays in {overlay_dir}")
     print("Channel rule: predicted-grade evidence channel, positive part only.")
+    grade_counts = {grade: sum(row["predicted_grade"] == grade for row in rows) for grade in range(5)}
+    print("Generated images by predicted grade:", grade_counts)
     print("DDR masks were used only for the displayed outlines, not to generate heatmaps.")
     print(f"Device: {device}; model: {network}; input size: {img_size}")
     return 0
