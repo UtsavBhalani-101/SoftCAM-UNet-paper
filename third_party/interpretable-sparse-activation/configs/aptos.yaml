@@ -57,10 +57,10 @@ train:
   checkpoint: null
   epochs: 20
   batch_size: 32 # target effective global batch, matched to SoftCAM/SegRDNet
-  micro_batch_size: 8 # per GPU under AMP; accumulation preserves effective batch 32 on 2xT4
+  micro_batch_size: 4 # per GPU to fit BagNet33 at 512px; accumulation preserves effective batch 32 on 2xT4
   amp: true
   num_workers: 4
-  log_interval: 20 # print CE every 20 GPU-local batches; DDP counter spans both ranks
+  log_interval: 20 # print CE every 20 local batches; rank 0 reports the DDP mean
   criterion: cross_entropy
   loss_weight: null
   loss_weight_decay_rate: 0

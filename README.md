@@ -147,15 +147,16 @@ TensorBoard and local run artifacts are retained.
 
 The launcher uses DDP, 512-pixel inputs, 20 epochs, target global batch 32,
 seed 42, and four workers. It processes four images per GPU and accumulates
-gradients to preserve the target batch (8 per GPU with two accumulation
-steps on 2xT4). Outputs use the same run-folder schema
+four microbatches per optimizer step to preserve the target batch on 2xT4.
+Outputs use the same run-folder schema
 as the other APTOS baselines (`config.json`, `metrics.json`, `logs/train.md`,
 `figures/`, checkpoints, TensorBoard events, and CSV summaries). The original
 BagNet33 ImageNet checkpoint endpoint is unavailable, so this config currently
 trains from random initialization; record that when comparing results.
 
-The sparse trainer prints one compact report per epoch, without batch progress
-updates. It records QWK, unweighted kappa, accuracy, macro/per-grade AUROC,
+The sparse trainer prints a cross-entropy progress line every 20 GPU-local
+batches, then one compact report per epoch. It records QWK, unweighted kappa,
+accuracy, macro/per-grade AUROC,
 classification Dice/F1, precision, recall/sensitivity, specificity, support,
 predicted grade counts, and the validation confusion matrix. Detailed epoch
 metrics are saved in `checkpoints/epoch_metrics.jsonl` and

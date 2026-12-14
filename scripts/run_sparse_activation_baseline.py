@@ -155,6 +155,7 @@ def main() -> int:
         "MICCAI_SPARSE_RUN_DIR": str(run_dir),
         "PYTHONUNBUFFERED": "1",
         "OMP_NUM_THREADS": "1",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         # Quiet CUDA stub / TensorFlow-style startup messages from imported dependencies.
         "TF_CPP_MIN_LOG_LEVEL": "3",
         "GLOG_minloglevel": "3",

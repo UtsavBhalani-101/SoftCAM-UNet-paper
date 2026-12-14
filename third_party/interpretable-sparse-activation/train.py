@@ -306,20 +306,23 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None, wandb_
                         loss = ce_loss
 
                     scaled_loss = loss / group_size
-            global_batch_index = step * world_size
-            if global_batch_index % log_interval == 0:
+            if step % log_interval == 0:
                 ce_for_log = ce_loss.detach().to(device=device, dtype=torch.float32).clone()
                 if distributed:
                     dist.all_reduce(ce_for_log, op=dist.ReduceOp.SUM)
                     ce_for_log /= world_size
                 if is_main:
-                    total_global_batches = len(train_loader) * world_size
                     print(
-                        f'ep {epoch - 1:02d} [{global_batch_index}/{total_global_batches}] '
+                        f'ep {epoch - 1:02d} [{step}/{len(train_loader)}] '
                         f'ce {ce_for_log.item():.3f}',
                         flush=True,
                     )
                 scaler.scale(scaled_loss).backward()
+            if cfg.train.sparsity:
+                # The hook stores a graph-connected activation tensor; release it
+                # after backward so it does not overlap the next forward pass.
+                activation.pop('avgpool', None)
+                del linear_fts, sparsity_constraint
 
             if sync_now:
                 scaler.step(optimizer)
