@@ -323,6 +323,8 @@ def save_overlay(evidence, image_rgb, out_path):
 
     heatmap = cv2.applyColorMap(np.uint8(255 * np.clip(evidence, 0, 1)), cv2.COLORMAP_JET)
     heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
+    if heatmap.shape[:2] != image_rgb.shape[:2]:
+        heatmap = cv2.resize(heatmap, (image_rgb.shape[1], image_rgb.shape[0]))
     overlay = cv2.addWeighted(image_rgb, 0.6, heatmap, 0.4, 0)
     Image.fromarray(overlay).save(out_path)
 
@@ -466,6 +468,7 @@ def main():
                     continue
                 with Image.open(image_path) as source:
                     image = source.convert('RGB')
+                    original_size = (image.height, image.width)
                 x = transform(image).unsqueeze(0).to(device)
                 with torch.inference_mode():
                     logits = model(x)
@@ -474,9 +477,7 @@ def main():
                     class_maps, logits[0].float().cpu().numpy(), args.channel_rule,
                     true_label=label,
                 )
-                evidence = upsample_normalize(
-                    evidence_grid, (int(cfg.data.input_size), int(cfg.data.input_size))
-                )
+                evidence = upsample_normalize(evidence_grid, original_size)
                 save_overlay(evidence, np.asarray(image),
                              aptos_dir / f'{image_id}_gt{label}_pred{prediction}_overlay.png')
                 save_panel(np.asarray(image), evidence, class_maps, None,
