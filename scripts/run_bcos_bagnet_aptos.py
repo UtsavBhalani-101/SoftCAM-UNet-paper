@@ -542,6 +542,11 @@ def train(args, run_dir: Path, log_path: Path):
     print(f"Per-grade classification Dice: {['%.4f' % d for d in final_metrics['dice_per_class']]}", flush=True)
     print(f"Confusion Matrix:\n{np.array(final_metrics['confusion_matrix'])}", flush=True)
 
+    try:
+        generate_aptos_heatmaps(args, best_path, run_dir)
+    except Exception as exc:
+        print(f"APTOS heatmap generation failed (non-fatal): {exc}", flush=True)
+
     with (run_dir / "epoch_history.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(epoch_rows[0]))
         writer.writeheader()
@@ -579,6 +584,99 @@ def grade_evidence_maps(model, images: torch.Tensor) -> torch.Tensor:
     return maps
 
 
+# ---------------------------------------------------------------------------
+# Visualizations (APTOS per-grade heatmaps and DDR lesion overlays)
+# ---------------------------------------------------------------------------
+
+def generate_aptos_heatmaps(args, checkpoint_path: Path, run_dir: Path):
+    """Per-grade evidence heatmaps for a few held-out APTOS images."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = bcos_bagnet33(num_classes=5, in_chans=6)
+    state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    model.load_state_dict(state["model"])
+    img_size = state.get("config", {}).get("img_size", args.img_size)
+    model.to(device).eval()
+
+    df = pd.read_csv(os.path.join(args.aptos_root, "train.csv"))
+    split_rng = torch.Generator().manual_seed(args.seed)
+    indices = torch.randperm(len(df), generator=split_rng).tolist()
+    val_indices = indices[int(0.8 * len(df)):]
+    transform = get_transforms(img_size=img_size, mode="val")
+
+    # Up to 2 images per grade, deterministic.
+    chosen = []
+    rng = np.random.RandomState(args.seed)
+    for grade in range(5):
+        grade_rows = [i for i in val_indices if int(df.iloc[i]["diagnosis"]) == grade]
+        rng.shuffle(grade_rows)
+        chosen.extend(grade_rows[:2])
+
+    figures_dir = run_dir / "figures"
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    for row_idx in chosen:
+        row = df.iloc[row_idx]
+        img_id = str(row["id_code"])
+        path = os.path.join(args.aptos_root, "train_images", f"{img_id}.png")
+        with Image.open(path) as source:
+            image = source.convert("RGB")
+            background = image.resize((img_size, img_size))
+            rgb = transform(image).unsqueeze(0).to(device)
+        tensor = torch.cat([rgb, 1.0 - rgb], dim=1)
+        maps = grade_evidence_maps(model, tensor)[0]  # [5, h, w]
+        maps = F.interpolate(maps[None], size=(img_size, img_size), mode="bilinear",
+                             align_corners=False)[0].float().cpu().numpy()
+
+        fig, axes = plt.subplots(1, 6, figsize=(22, 4))
+        axes[0].imshow(background)
+        axes[0].set_title(f"img {img_id}\ntrue grade {int(row['diagnosis'])}")
+        axes[0].axis("off")
+        for grade in range(5):
+            grade_map = maps[grade]
+            if grade_map.max() > 0:
+                grade_map = grade_map / grade_map.max()
+            axes[grade + 1].imshow(background)
+            axes[grade + 1].imshow(grade_map, cmap="jet", alpha=0.5)
+            axes[grade + 1].set_title(f"grade {grade} evidence")
+            axes[grade + 1].axis("off")
+        fig.tight_layout()
+        fig.savefig(figures_dir / f"aptos_heatmap_{img_id}.png", dpi=120, bbox_inches="tight")
+        plt.close(fig)
+    print(f"APTOS heatmaps: {len(chosen)} images -> {figures_dir}", flush=True)
+
+
+def save_ddr_overlay(run_dir: Path, image: Image.Image, scores: np.ndarray,
+                     prediction: np.ndarray, target: np.ndarray, image_id: str,
+                     original_size: tuple):
+    """One panel figure: image, evidence map, thresholded prediction, mask."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    figures_dir = run_dir / "figures"
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    background = image.resize((original_size[1], original_size[0]))
+    fig, axes = plt.subplots(1, 4, figsize=(18, 5))
+    axes[0].imshow(background)
+    axes[0].set_title(f"DDR {image_id}")
+    axes[1].imshow(scores, cmap="jet")
+    axes[1].set_title("evidence map (max-norm)")
+    axes[2].imshow(background)
+    axes[2].imshow(prediction, cmap="Reds", alpha=0.5)
+    axes[2].set_title("thresholded prediction")
+    axes[3].imshow(background)
+    axes[3].imshow(target, cmap="Greens", alpha=0.5)
+    axes[3].set_title("union lesion mask")
+    for ax in axes:
+        ax.axis("off")
+    fig.tight_layout()
+    fig.savefig(figures_dir / f"ddr_overlay_{image_id}.png", dpi=120, bbox_inches="tight")
+    plt.close(fig)
+
+
 def evaluate_ddr(args, checkpoint_path: Path, run_dir: Path) -> dict[str, Any]:
     from check_ddr_kaggle import collect_masks, discover, find_image_for
 
@@ -602,6 +700,7 @@ def evaluate_ddr(args, checkpoint_path: Path, run_dir: Path) -> dict[str, Any]:
     skipped_no_positive = empty_target_false_positives = empty_target_images = 0
     total_intersection = total_predicted = total_ground_truth = 0
     missing_images = []
+    overlays_saved = 0
 
     for index, image_id in enumerate(sorted(image_ids), start=1):
         image_path = find_image_for(image_id, discovered["image_dirs"])
@@ -630,6 +729,10 @@ def evaluate_ddr(args, checkpoint_path: Path, run_dir: Path) -> dict[str, Any]:
         if max_score > 0:
             scores = scores / max_score
         prediction = scores >= args.lesion_threshold
+        if overlays_saved < 4:
+            save_ddr_overlay(run_dir, image, scores, prediction,
+                             target.astype(float), image_id, original_size)
+            overlays_saved += 1
         positive_pixels = int(target.sum())
         predicted_pixels = int(prediction.sum())
         intersection = int(np.logical_and(prediction, target).sum())
