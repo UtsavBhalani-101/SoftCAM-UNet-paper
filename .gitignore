@@ -51,6 +51,7 @@ third_party/chen_unet/experiments_segrd_segmentation_out/
 /third_party/B-cos-v2/setup.py
 /third_party/B-cos-v2/pyproject.toml
 docs/
+deliverables/
 reports/
 # SoftCAM reference-repo examples and paper artifacts (not needed for DDR training)
 /third_party/interpretable-sparse-activation/files/images/
