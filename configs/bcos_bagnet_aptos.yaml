@@ -14,5 +14,8 @@ workers: 4
 img_size: 512
 seed: 42
 lesion_threshold: 0.5
+train_eval_n: 800
+wandb: true
+wandb_project: bcos-bagnet-aptos
 output: null
 smoke: false

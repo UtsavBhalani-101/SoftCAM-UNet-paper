@@ -49,8 +49,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import warnings
+
 import numpy as np
 import pandas as pd
+import yaml
 from PIL import Image
 from sklearn.metrics import cohen_kappa_score, confusion_matrix, roc_auc_score
 
@@ -66,6 +69,9 @@ sys.path.insert(0, str(ROOT))
 
 from _run_artifacts import apply_yaml_defaults, prepare_run, write_metrics  # noqa: E402
 from src.models import bcos_bagnet33  # noqa: E402
+
+# Suppress torchvision's per-call antialias UserWarning and similar noise.
+warnings.filterwarnings("ignore", category=UserWarning)
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +188,9 @@ def get_transforms(img_size: int = 512, mode: str = "train"):
 def compute_all_metrics(probs: np.ndarray, preds: np.ndarray, targets: np.ndarray,
                         num_classes: int = 5):
     qwk = cohen_kappa_score(targets, preds, weights="quadratic")
+    kappa = cohen_kappa_score(targets, preds)
     acc = float((preds == targets).mean())
+    binary_acc = float(((preds >= 2) == (targets >= 2)).mean())
     cm = confusion_matrix(targets, preds, labels=list(range(num_classes)))
 
     # Multiclass grade-classification Dice (equivalent to per-class F1),
@@ -193,39 +201,119 @@ def compute_all_metrics(probs: np.ndarray, preds: np.ndarray, targets: np.ndarra
         2 * true_positive, dice_denominator,
         out=np.zeros_like(true_positive), where=dice_denominator > 0,
     )
+    per_class = []
+    total = cm.sum()
+    for k in range(num_classes):
+        tp = float(cm[k, k])
+        fp = float(cm[:, k].sum() - cm[k, k])
+        fn = float(cm[k, :].sum() - cm[k, k])
+        tn = float(total - tp - fp - fn)
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        specificity = tn / (tn + fp) if tn + fp else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        try:
+            auc_k = float(roc_auc_score((targets == k).astype(int), probs[:, k]))
+        except ValueError:
+            auc_k = float("nan")
+        per_class.append({
+            "grade": k, "precision": precision, "recall": recall,
+            "specificity": specificity, "f1": f1, "auc": auc_k,
+            "support": int(cm[k, :].sum()),
+        })
     try:
         auc_macro = float(roc_auc_score(targets, probs, multi_class="ovr", labels=list(range(num_classes))))
     except ValueError:
         auc_macro = float("nan")
     return {
         "qwk": float(qwk),
+        "kappa": float(kappa),
         "accuracy": acc,
+        "binary_acc_ge2": binary_acc,
         "confusion_matrix": cm.tolist(),
         "dice_per_class": dice_per_class.tolist(),
         "dice_macro": float(dice_per_class.mean()),
         "auc_macro": auc_macro,
+        "per_class": per_class,
+        "recall_by_grade": [c["recall"] for c in per_class],
+        "pred_count_by_grade": [int((preds == k).sum()) for k in range(num_classes)],
     }
 
 
 @torch.no_grad()
 def evaluate(model, loader, criterion, device):
     model.eval()
+    base = model.module if isinstance(model, nn.DataParallel) else model
+    # Activation-map stats: the pre-pooling fc output is the B-cos per-grade
+    # evidence map; mean|A| and fraction positive mirror the SoftCAM trainer.
+    map_stats = {"abs_sum": 0.0, "n": 0, "pos": 0}
+
+    def capture_maps(_module, _inputs, output):
+        detached = output.detach()
+        map_stats["abs_sum"] += detached.abs().sum().item()
+        map_stats["n"] += detached.numel()
+        map_stats["pos"] += int((detached > 0).sum().item())
+
+    hook = base.fc.register_forward_hook(capture_maps)
     all_probs, all_preds, all_targets, total_loss = [], [], [], 0.0
-    for batch in loader:
-        images = batch["image"].to(device, non_blocking=True)
-        targets = batch["target"].to(device, non_blocking=True)
-        logits = model(images)
-        total_loss += criterion(logits, targets).item() * images.size(0)
-        probs = torch.softmax(logits, dim=1)
-        all_probs.append(probs.cpu().numpy())
-        all_preds.append(logits.argmax(dim=1).cpu().numpy())
-        all_targets.append(targets.cpu().numpy())
+    try:
+        for batch in loader:
+            images = batch["image"].to(device, non_blocking=True)
+            targets = batch["target"].to(device, non_blocking=True)
+            logits = model(images)
+            total_loss += criterion(logits, targets).item() * images.size(0)
+            probs = torch.softmax(logits, dim=1)
+            all_probs.append(probs.cpu().numpy())
+            all_preds.append(logits.argmax(dim=1).cpu().numpy())
+            all_targets.append(targets.cpu().numpy())
+    finally:
+        hook.remove()
     probs = np.concatenate(all_probs)
     preds = np.concatenate(all_preds)
     targets = np.concatenate(all_targets)
     metrics = compute_all_metrics(probs, preds, targets)
     metrics["loss"] = total_loss / len(loader.dataset)
+    n = max(1, map_stats["n"])
+    metrics["map_stats"] = {
+        "mean_abs": map_stats["abs_sum"] / n,
+        "frac_pos": map_stats["pos"] / n,
+    }
     return metrics
+
+
+def print_epoch_summary(epoch, num_epochs, secs, lr, train_loss, val_loss,
+                        train_metrics, val_metrics):
+    print(f"ep {epoch}/{num_epochs} | lr {lr:.2e} | {secs:.0f}s", flush=True)
+    print(f"loss | train total {train_loss:.4f} (BCE) | val CE {val_loss:.4f}", flush=True)
+    print(
+        f"train: qwk {train_metrics['qwk']:.3f} acc {train_metrics['accuracy']:.3f} "
+        f"dice {train_metrics['dice_macro']:.3f} auc {train_metrics['auc_macro']:.3f} | "
+        f"val: qwk {val_metrics['qwk']:.3f} acc {val_metrics['accuracy']:.3f} "
+        f"dice {val_metrics['dice_macro']:.3f} auc {val_metrics['auc_macro']:.3f} "
+        f"kappa {val_metrics['kappa']:.3f}",
+        flush=True,
+    )
+    print(f"val recall by grade: {[round(r, 3) for r in val_metrics['recall_by_grade']]}", flush=True)
+    print(f"val predicted count by grade: {val_metrics['pred_count_by_grade']}", flush=True)
+    print(f"val binary accuracy (grade >= 2): {val_metrics['binary_acc_ge2']:.3f}", flush=True)
+    train_maps = train_metrics["map_stats"]
+    val_maps = val_metrics["map_stats"]
+    print(
+        f"activation maps | train mean|A| {train_maps['mean_abs']:.4f}, "
+        f"frac>0 {train_maps['frac_pos']:.4f} | val mean|A| {val_maps['mean_abs']:.4f}, "
+        f"frac>0 {val_maps['frac_pos']:.4f}",
+        flush=True,
+    )
+    for c in val_metrics["per_class"]:
+        print(
+            f"  grade {c['grade']}: precision {c['precision']:.3f} recall {c['recall']:.3f} "
+            f"specificity {c['specificity']:.3f} F1/Dice {c['f1']:.3f} AUC {c['auc']:.3f} "
+            f"support {c['support']}",
+            flush=True,
+        )
+    print("val confusion matrix (rows = true grade, columns = predicted grade):", flush=True)
+    for row in val_metrics["confusion_matrix"]:
+        print("   " + "".join(f"{v:>6}" for v in row), flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +392,16 @@ def train(args, run_dir: Path, log_path: Path):
         persistent_workers=args.workers > 0,
     )
 
+    # Train-eval subset: training images scored with val transforms, same
+    # convention as the SoftCAM trainer's train-eval subset.
+    train_eval_n = min(getattr(args, "train_eval_n", 800), len(train_indices))
+    train_eval_dataset = Subset(val_source, train_indices[:train_eval_n])
+    train_eval_loader = DataLoader(
+        train_eval_dataset, batch_size=args.val_batch_size, shuffle=False,
+        num_workers=args.workers, pin_memory=True,
+        persistent_workers=args.workers > 0,
+    )
+
     model = bcos_bagnet33(num_classes=num_classes, in_chans=6)
     model.to(device)
     if torch.cuda.device_count() > 1:
@@ -317,7 +415,8 @@ def train(args, run_dir: Path, log_path: Path):
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = build_scheduler(optimizer, args.warmup_epochs, args.epochs, args.warmup_decay)
 
-    best_metric, best_epoch = -1.0, -1
+    best_qwk, best_qwk_epoch = -1.0, -1
+    best_loss, best_loss_epoch = float("inf"), -1
     start_epoch = 0
     if args.resume and Path(args.resume).is_file():
         state = torch.load(args.resume, map_location="cpu", weights_only=False)
@@ -325,17 +424,34 @@ def train(args, run_dir: Path, log_path: Path):
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         start_epoch = state["epoch"]
-        best_metric, best_epoch = state["best_metric"], state["best_epoch"]
+        best_qwk, best_qwk_epoch = state["best_metric"], state["best_epoch"]
+        best_loss = state.get("best_loss", float("inf"))
+        best_loss_epoch = state.get("best_loss_epoch", -1)
         print(f"Resumed from {args.resume} at epoch {start_epoch}", flush=True)
+
+    wandb_run = None
+    if getattr(args, "wandb", False):
+        try:
+            import wandb
+            wandb_run = wandb.init(
+                project=args.wandb_project, entity=args.wandb_entity,
+                name=run_dir.name, config=vars(args), resume="allow",
+            )
+            print(f"wandb: run {wandb_run.url}", flush=True)
+        except Exception as exc:
+            print(f"wandb disabled ({exc}); logging to console only", flush=True)
+            wandb_run = None
 
     ckpt_path = run_dir / "checkpoint.pth"
     best_path = run_dir / "best_model.pth"
     epoch_rows = []
+    global_step = start_epoch * len(train_loader)
     for epoch in range(start_epoch, args.epochs):
         model.train()
         t0 = datetime.now()
         running_loss, seen = 0.0, 0
-        for batch in train_loader:
+        num_batches = len(train_loader)
+        for batch_idx, batch in enumerate(train_loader):
             images = batch["image"].to(device, non_blocking=True)
             targets = batch["target"].to(device, non_blocking=True)
             optimizer.zero_grad()
@@ -346,34 +462,71 @@ def train(args, run_dir: Path, log_path: Path):
             optimizer.step()
             running_loss += loss.item() * images.size(0)
             seen += images.size(0)
+            if batch_idx % 20 == 0 or batch_idx == num_batches - 1:
+                print(f"ep {epoch} [{batch_idx}/{num_batches}] ce {loss.item():.3f}", flush=True)
+                if wandb_run is not None:
+                    wandb_run.log({"batch/ce": loss.item(), "epoch": epoch}, step=global_step)
+            global_step += 1
         scheduler.step()
         train_loss = running_loss / max(1, seen)
 
         val_metrics = evaluate(model, val_loader, criterion, device)
+        train_eval_metrics = evaluate(model, train_eval_loader, criterion, device)
         secs = (datetime.now() - t0).total_seconds()
         lr_now = optimizer.param_groups[0]["lr"]
-        print(
-            f"Epoch {epoch + 1}/{args.epochs} ({secs:.0f}s) lr {lr_now:.6f} | "
-            f"train loss {train_loss:.4f} | val loss {val_metrics['loss']:.4f} | "
-            f"val qwk {val_metrics['qwk']:.4f} acc {val_metrics['accuracy']:.4f}",
-            flush=True,
-        )
+        print_epoch_summary(epoch + 1, args.epochs, secs, lr_now,
+                            train_loss, val_metrics["loss"],
+                            train_eval_metrics, val_metrics)
         epoch_rows.append({
             "epoch": epoch + 1, "seconds": secs, "lr": lr_now,
             "train_loss": train_loss,
             "val_loss": val_metrics["loss"], "val_qwk": val_metrics["qwk"],
             "val_accuracy": val_metrics["accuracy"],
+            "train_eval_qwk": train_eval_metrics["qwk"],
+            "train_eval_auc": train_eval_metrics["auc_macro"],
         })
-        if val_metrics["qwk"] > best_metric:
-            best_metric, best_epoch = val_metrics["qwk"], epoch + 1
+        if val_metrics["loss"] < best_loss:
+            best_loss, best_loss_epoch = val_metrics["loss"], epoch + 1
+            print(f"Epoch: {epoch + 1}, loss {val_metrics['loss']:.6f}", flush=True)
             save_checkpoint(best_path, model, optimizer, scheduler, epoch + 1,
-                            best_metric, best_epoch,
-                            {"img_size": args.img_size, "seed": args.seed, "num_classes": num_classes})
+                            best_qwk, best_qwk_epoch,
+                            {"img_size": args.img_size, "seed": args.seed,
+                             "num_classes": num_classes,
+                             "best_loss": best_loss, "best_loss_epoch": best_loss_epoch})
+        if val_metrics["qwk"] > best_qwk:
+            best_qwk, best_qwk_epoch = val_metrics["qwk"], epoch + 1
         save_checkpoint(ckpt_path, model, optimizer, scheduler, epoch + 1,
-                        best_metric, best_epoch,
-                        {"img_size": args.img_size, "seed": args.seed, "num_classes": num_classes})
+                        best_qwk, best_qwk_epoch,
+                        {"img_size": args.img_size, "seed": args.seed,
+                         "num_classes": num_classes,
+                         "best_loss": best_loss, "best_loss_epoch": best_loss_epoch})
+        if wandb_run is not None:
+            payload = {
+                "epoch": epoch + 1, "lr": lr_now, "epoch_time_s": secs,
+                "loss/train": train_loss, "loss/val": val_metrics["loss"],
+                "train_eval/qwk": train_eval_metrics["qwk"],
+                "train_eval/acc": train_eval_metrics["accuracy"],
+                "train_eval/dice": train_eval_metrics["dice_macro"],
+                "train_eval/auc": train_eval_metrics["auc_macro"],
+                "val/qwk": val_metrics["qwk"], "val/acc": val_metrics["accuracy"],
+                "val/dice": val_metrics["dice_macro"], "val/auc": val_metrics["auc_macro"],
+                "val/kappa": val_metrics["kappa"],
+                "val/binary_acc_ge2": val_metrics["binary_acc_ge2"],
+            }
+            for grade, recall in enumerate(val_metrics["recall_by_grade"]):
+                payload[f"val/recall_grade_{grade}"] = recall
+                payload[f"val/pred_count_grade_{grade}"] = val_metrics["pred_count_by_grade"][grade]
+            cm_table = wandb.Table(columns=["gt\\pred"] + [str(i) for i in range(5)])
+            for row in val_metrics["confusion_matrix"]:
+                cm_table.add_data(str(row[0]), *row[1:])
+            payload["val/confusion_matrix"] = cm_table
+            wandb_run.log(payload, step=epoch + 1)
 
-    print(f"Best validation QWK: {best_metric:.4f} at epoch {best_epoch}", flush=True)
+    if wandb_run is not None:
+        wandb_run.finish()
+
+    print(f"Best validation QWK: {best_qwk:.4f} at epoch {best_qwk_epoch}", flush=True)
+    print(f"Best validation loss: {best_loss:.6f} at epoch {best_loss_epoch}", flush=True)
 
     # Final evaluation with the best model, same output format as the
     # SoftCAM trainer so _run_artifacts.write_metrics can scrape it.
@@ -393,7 +546,7 @@ def train(args, run_dir: Path, log_path: Path):
         writer = csv.DictWriter(handle, fieldnames=list(epoch_rows[0]))
         writer.writeheader()
         writer.writerows(epoch_rows)
-    return best_metric, best_epoch
+    return best_qwk, best_qwk_epoch, best_loss, best_loss_epoch
 
 
 # ---------------------------------------------------------------------------
@@ -547,6 +700,9 @@ def evaluate_ddr(args, checkpoint_path: Path, run_dir: Path) -> dict[str, Any]:
         writer.writerows(per_image_rows)
     print(f"DDR any-lesion macro image Dice: {result['score']:.6f} "
           f"(micro {micro_dice:.6f}) over {len(evaluated)} images", flush=True)
+    print("Checkpoint evaluated:", checkpoint_path, flush=True)
+    print("DDR root:", args.ddr_root, flush=True)
+    print("Results:", run_dir / "ddr_lesion_metrics.json", flush=True)
     return result
 
 
@@ -579,6 +735,12 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--lesion-threshold", type=float, default=0.5,
                         help="Threshold after per-image max normalization of evidence maps")
+    parser.add_argument("--train-eval-n", type=int, default=800,
+                        help="Training images re-scored with val transforms each epoch")
+    parser.add_argument("--wandb", action=argparse.BooleanOptionalAction, default=True,
+                        help="Log epochs to wandb (disabled automatically if login fails)")
+    parser.add_argument("--wandb-project", default="bcos-bagnet-aptos")
+    parser.add_argument("--wandb-entity", default=None)
     parser.add_argument("--train-only", action="store_true", help="Skip DDR evaluation")
     parser.add_argument("--smoke", action="store_true", help="Cap the training set at 200 images")
     apply_yaml_defaults(parser)
@@ -615,9 +777,21 @@ def main() -> int:
     print(f"Run directory: {run_dir}", flush=True)
 
     if training:
-        best_metric, best_epoch = train(args, run_dir, log_path)
+        best_qwk, best_qwk_epoch, best_loss, best_loss_epoch = train(args, run_dir, log_path)
         write_metrics(run_dir, "B-cos BagNet-33", 0,
-                      f"Best validation QWK: {best_metric} at epoch {best_epoch}")
+                      f"Best validation QWK: {best_qwk} at epoch {best_qwk_epoch}")
+        # Standalone eval convention (same as the sparse-activation runs):
+        # metrics.json with status completed + the run config alongside it.
+        metrics_path = run_dir / "metrics.json"
+        metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        metrics["status"] = "completed"
+        metrics["best_loss"] = best_loss
+        metrics["best_loss_epoch"] = best_loss_epoch
+        metrics["checkpoint"] = str((run_dir / "best_model.pth").resolve())
+        metrics_path.write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    with (run_dir / "config.yaml").open("w", encoding="utf-8") as handle:
+        yaml.safe_dump({k: str(v) for k, v in vars(args).items()}, handle, sort_keys=True)
 
     if not args.train_only:
         checkpoint_path = args.checkpoint or (run_dir / "best_model.pth")
