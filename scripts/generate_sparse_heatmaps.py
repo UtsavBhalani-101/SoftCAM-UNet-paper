@@ -88,6 +88,8 @@ def parse_args():
                         help='Gaussian sigma (pixels) applied to the upsampled heatmap '
                              'before fundus masking; purely cosmetic, scoring uses the '
                              'same processed map. 0 disables.')
+    parser.add_argument('--strip-max-side', type=int, default=512,
+                        help='Max panel side (pixels) for the SoftCAM-style strip figures.')
     parser.add_argument('--device', default=None, help='torch device; defaults to cuda if available.')
     return parser.parse_args()
 
@@ -356,6 +358,69 @@ def postprocess_evidence(evidence, image_rgb, smooth_sigma=0.0):
     return evidence.astype(np.float32)
 
 
+def resize_panel(image, max_side):
+    height, width = image.shape[:2]
+    scale = min(1.0, max_side / max(height, width))
+    if scale == 1.0:
+        return image
+    import cv2
+
+    return cv2.resize(
+        image,
+        (max(1, round(width * scale)), max(1, round(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def add_title(image, title):
+    import cv2
+
+    result = image.copy()
+    cv2.rectangle(result, (0, 0), (result.shape[1], 34), (0, 0, 0), thickness=-1)
+    cv2.putText(result, title, (10, 24), cv2.FONT_HERSHEY_SIMPLEX,
+                0.62, (255, 255, 255), 1, cv2.LINE_AA)
+    return result
+
+
+def save_strip(image_rgb, evidence, gt_mask, out_path, prediction,
+               dataset='DDR', max_side=512):
+    """Same three-panel strip format as generate_softcam_ddr_heatmaps.py:
+    fundus image | JET evidence overlay (+ lesion outline) | union mask."""
+    import cv2
+
+    heatmap_u8 = np.clip(evidence * 255, 0, 255).astype(np.uint8)
+    color_map = cv2.cvtColor(cv2.applyColorMap(heatmap_u8, cv2.COLORMAP_JET),
+                             cv2.COLOR_BGR2RGB)
+    if color_map.shape[:2] != image_rgb.shape[:2]:
+        color_map = cv2.resize(color_map, (image_rgb.shape[1], image_rgb.shape[0]))
+    blended = cv2.addWeighted(image_rgb, 0.58, color_map, 0.42, 0)
+
+    outline_title = 'positive evidence'
+    if gt_mask is not None:
+        contours, _ = cv2.findContours(
+            gt_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        cv2.drawContours(blended, contours, -1, (0, 255, 0), thickness=2)
+        outline_title += ' + lesion outline'
+
+    panels = [
+        add_title(resize_panel(image_rgb, max_side), f'{dataset} fundus image'),
+        add_title(resize_panel(blended, max_side),
+                  f'Predicted grade {prediction}: {outline_title}'),
+    ]
+    if gt_mask is not None:
+        mask_panel = np.where(gt_mask[..., None],
+                              np.array([255, 255, 255], dtype=np.uint8), 0)
+        panels.append(add_title(resize_panel(mask_panel, max_side),
+                                f'{dataset} union lesion mask'))
+    panel_height = min(panel.shape[0] for panel in panels)
+    panels = [
+        cv2.resize(panel, (panel.shape[1], panel_height), interpolation=cv2.INTER_AREA)
+        for panel in panels
+    ]
+    Image.fromarray(np.concatenate(panels, axis=1)).save(out_path)
+
+
 def save_overlay(evidence, image_rgb, out_path):
     import cv2
 
@@ -517,6 +582,9 @@ def main():
                 )
                 evidence = upsample_normalize(evidence_grid, original_size)
                 evidence = postprocess_evidence(evidence, np.asarray(image), args.smooth_sigma)
+                save_strip(np.asarray(image), evidence, None,
+                           aptos_dir / f'{image_id}_gt{label}_pred{prediction}_strip.png',
+                           prediction, dataset='APTOS', max_side=args.strip_max_side)
                 save_overlay(evidence, np.asarray(image),
                              aptos_dir / f'{image_id}_gt{label}_pred{prediction}_overlay.png')
                 save_panel(np.asarray(image), evidence, class_maps, None,
@@ -626,6 +694,9 @@ def main():
 
                 save_overlay(evidence_full, np.asarray(image),
                              ddr_dir / f'{image_id}_overlay.png')
+                save_strip(np.asarray(image), evidence_full, target,
+                           ddr_dir / f'{image_id}_strip.png',
+                           prediction, dataset='DDR', max_side=args.strip_max_side)
                 save_panel(np.asarray(image), evidence_full, class_maps, target,
                            ddr_dir / f'{image_id}_panel.png',
                            image_id, row['gt_label'], prediction)
