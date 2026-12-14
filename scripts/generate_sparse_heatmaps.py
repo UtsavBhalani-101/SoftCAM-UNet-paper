@@ -469,7 +469,7 @@ def main():
                 x = transform(image).unsqueeze(0).to(device)
                 with torch.inference_mode():
                     logits = model(x)
-                    class_maps = capture.pop('maps')[0].float().cpu().numpy()
+                    class_maps = spatial_maps.pop('maps')[0].float().cpu().numpy()
                 evidence_grid, prediction = channel_evidence(
                     class_maps, logits[0].float().cpu().numpy(), args.channel_rule,
                     true_label=label,
