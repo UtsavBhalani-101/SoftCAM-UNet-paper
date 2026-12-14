@@ -534,9 +534,9 @@ def main():
                 x = transform(image).unsqueeze(0).to(device)
 
                 with torch.inference_mode():
-                    capture.pop('maps', None)
+                    spatial_maps.pop('maps', None)
                     logits = model(x)
-                    class_maps = capture.pop('maps')[0].float().cpu().numpy()
+                    class_maps = spatial_maps.pop('maps')[0].float().cpu().numpy()
                     probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
                     prediction = int(np.argmax(logits[0].cpu().numpy()))
                     original_prob = float(probs[prediction])
