@@ -518,7 +518,7 @@ def train(args, run_dir: Path, log_path: Path):
                 payload[f"val/pred_count_grade_{grade}"] = val_metrics["pred_count_by_grade"][grade]
             cm_table = wandb.Table(columns=["gt\\pred"] + [str(i) for i in range(5)])
             for row in val_metrics["confusion_matrix"]:
-                cm_table.add_data(str(row[0]), *row[1:])
+                cm_table.add_data(str(row[0]), *row)
             payload["val/confusion_matrix"] = cm_table
             wandb_run.log(payload, step=epoch + 1)
 
