@@ -306,6 +306,11 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None, wandb_
                         loss = ce_loss
 
                     scaled_loss = loss / group_size
+                # Every microbatch must contribute gradients. Keep backward
+                # inside DDP's no_sync context when accumulating, but outside
+                # autocast so the scaler handles the scaled loss normally.
+                scaler.scale(scaled_loss).backward()
+
             if step % log_interval == 0:
                 ce_for_log = ce_loss.detach().to(device=device, dtype=torch.float32).clone()
                 if distributed:
@@ -317,7 +322,6 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None, wandb_
                         f'ce {ce_for_log.item():.3f}',
                         flush=True,
                     )
-                scaler.scale(scaled_loss).backward()
             if cfg.train.sparsity:
                 # The hook stores a graph-connected activation tensor; release it
                 # after backward so it does not overlap the next forward pass.
