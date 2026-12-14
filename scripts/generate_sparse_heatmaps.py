@@ -84,6 +84,10 @@ def parse_args():
                         help='Also compute QWK on the DDR grading subset.')
     parser.add_argument('--score-all-ddr', action='store_true',
                         help='Score every annotated DDR image instead of only the sampled ones.')
+    parser.add_argument('--smooth-sigma', type=float, default=0.0,
+                        help='Gaussian sigma (pixels) applied to the upsampled heatmap '
+                             'before fundus masking; purely cosmetic, scoring uses the '
+                             'same processed map. 0 disables.')
     parser.add_argument('--device', default=None, help='torch device; defaults to cuda if available.')
     return parser.parse_args()
 
@@ -318,6 +322,40 @@ def deletion_curve(model, x, evidence_grid, capture, steps, original_prob):
 # Image helpers
 # ---------------------------------------------------------------------------
 
+def fundus_mask(image_rgb, brightness_threshold=12):
+    """Binary mask of the retinal circle: threshold brightness, keep the largest
+    component, close small holes. Evidence outside it is an artifact of the
+    black surround and image borders, not lesion evidence."""
+    import cv2
+
+    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+    _, binary = cv2.threshold(gray, brightness_threshold, 255, cv2.THRESH_BINARY)
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE,
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    mask = np.zeros(binary.shape, np.uint8)
+    if contours:
+        largest = max(contours, key=cv2.contourArea)
+        cv2.drawContours(mask, [largest], -1, 255, -1)
+    return mask > 0
+
+
+def postprocess_evidence(evidence, image_rgb, smooth_sigma=0.0):
+    """Optional Gaussian smoothing, then restrict to the fundus region."""
+    if smooth_sigma > 0:
+        import cv2
+
+        evidence = cv2.GaussianBlur(evidence, (0, 0), smooth_sigma)
+        peak = float(evidence.max())
+        if peak > 0:
+            evidence = evidence / peak
+    evidence = evidence * fundus_mask(image_rgb)
+    peak = float(evidence.max())
+    if peak > 0:
+        evidence = evidence / peak
+    return evidence.astype(np.float32)
+
+
 def save_overlay(evidence, image_rgb, out_path):
     import cv2
 
@@ -478,6 +516,7 @@ def main():
                     true_label=label,
                 )
                 evidence = upsample_normalize(evidence_grid, original_size)
+                evidence = postprocess_evidence(evidence, np.asarray(image), args.smooth_sigma)
                 save_overlay(evidence, np.asarray(image),
                              aptos_dir / f'{image_id}_gt{label}_pred{prediction}_overlay.png')
                 save_panel(np.asarray(image), evidence, class_maps, None,
@@ -556,6 +595,9 @@ def main():
                         (original_size[1], original_size[0]), Image.Resampling.BILINEAR
                     )
                 ).astype(np.float32) / 255.0
+                evidence_full = postprocess_evidence(
+                    evidence_full, np.asarray(image), args.smooth_sigma
+                )
                 prediction_mask = evidence_full >= EVIDENCE_THRESHOLD
                 precision, sensitivity, dice = pixel_metrics(prediction_mask, target)
                 topk, k = topk_patch_precision(
@@ -618,6 +660,12 @@ def main():
             'resolution with nearest-neighbour resize where needed, so heatmap and mask align.'
         ),
         'threshold': EVIDENCE_THRESHOLD,
+        'fundus_masked': True,
+        'fundus_mask_note': (
+            'Evidence is zeroed outside the detected retinal circle; the black '
+            'surround and image-border patches carry artifact evidence.'
+        ),
+        'smooth_sigma': args.smooth_sigma,
         'topk_patch_definition': (
             f'A {PATCH_POSITIVE_FRACTION:.0%}-lesion-covered patch is positive; k = number of '
             'positive patches; precision = fraction of the top-k evidence patches that are positive.'
