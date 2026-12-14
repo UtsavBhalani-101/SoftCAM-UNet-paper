@@ -33,6 +33,23 @@ results/
 results2/
 checkpoints/
 third_party/chen_unet/experiments_segrd_segmentation_out/
+# External reference clones for the BagNet + B-cos experiment.
+# Model sources and reference docs are tracked; only demo/tooling files
+# that do not contribute to the core mechanism are ignored.
+/third_party/bag-of-local-features-models/heatmap_visualisation.ipynb
+/third_party/B-cos-v2/.github/
+/third_party/B-cos-v2/.pre-commit-config.yaml
+/third_party/B-cos-v2/.gitmodules
+/third_party/B-cos-v2/environment.yml
+/third_party/B-cos-v2/environment_detailed.yml
+/third_party/B-cos-v2/interpretability/
+/third_party/B-cos-v2/scripts/
+/third_party/B-cos-v2/run_with_submitit.py
+/third_party/B-cos-v2/train.py
+/third_party/B-cos-v2/evaluate.py
+/third_party/B-cos-v2/hubconf.py
+/third_party/B-cos-v2/setup.py
+/third_party/B-cos-v2/pyproject.toml
 docs/
 reports/
 # SoftCAM reference-repo examples and paper artifacts (not needed for DDR training)
