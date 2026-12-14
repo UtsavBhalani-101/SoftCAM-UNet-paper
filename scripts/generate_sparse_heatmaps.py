@@ -59,6 +59,10 @@ def parse_args():
     parser.add_argument('--project-root', type=Path, default=PROJECT_ROOT)
     parser.add_argument('--run-dir', type=Path, default=None,
                         help='Sparse run directory; defaults to the newest completed run.')
+    parser.add_argument('--out-dir', type=Path, default=None,
+                        help='Where to write heatmaps. Defaults to <run-dir>/heatmaps; '
+                             'pass a /kaggle/working path when the run dir is a '
+                             'read-only mounted dataset.')
     parser.add_argument('--aptos-root', type=Path, default=None,
                         help='APTOS root with train.csv and train_images/.')
     parser.add_argument('--ddr-root', type=Path, default=None,
@@ -424,9 +428,10 @@ def main():
     device = torch.device(args.device or ('cuda' if torch.cuda.is_available() else 'cpu'))
 
     run_dir = find_run_dir(results_root, args.run_dir)
-    heatmap_root = run_dir / 'heatmaps'
+    heatmap_root = args.out_dir.resolve() if args.out_dir else run_dir / 'heatmaps'
     heatmap_root.mkdir(parents=True, exist_ok=True)
     print(f'Run directory: {run_dir}')
+    print(f'Heatmaps output: {heatmap_root}')
     print(f'Channel rule: {args.channel_rule} (use the same rule for every model)')
 
     model, cfg, checkpoint_path = load_model(run_dir, device)
