@@ -1,0 +1,18 @@
+# B-cos BagNet-33 APTOS launcher defaults; data_dir is intentionally omitted
+# so the MICCAI_DATA_ROOT environment variable can supply it.
+# Training recipe follows the B-cos v2 repo (TRAINING.md / ImageNet configs),
+# not the SoftCAM/ResNet baseline recipe: Adam (not AdamW), lr 1e-3,
+# 5-epoch linear warmup, UniformOffLabels BCE loss, AGC gradient clipping,
+# 6-channel RGB + inverted RGB input with no mean/std normalization.
+epochs: 20
+batch_size: 32
+val_batch_size: 32
+lr: 1.0e-3
+warmup_epochs: 5
+warmup_decay: 0.01
+workers: 4
+img_size: 512
+seed: 42
+lesion_threshold: 0.5
+output: null
+smoke: false
