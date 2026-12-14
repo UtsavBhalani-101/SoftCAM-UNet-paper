@@ -84,29 +84,77 @@ def parse_args():
     return parser.parse_args()
 
 
+def pick_checkpoint(run_dir: Path) -> Path | None:
+    checkpoints = run_dir / 'checkpoints'
+    if not checkpoints.is_dir():
+        return None
+    for name in ('best_validation_weights_kappa.pt', 'final_weights.pt'):
+        candidate = checkpoints / name
+        if candidate.is_file():
+            return candidate
+    alternatives = sorted(checkpoints.glob('best_validation_weights_*.pt'))
+    return alternatives[0] if alternatives else None
+
+
+def run_status(run_dir: Path) -> str:
+    metrics_path = run_dir / 'metrics.json'
+    if not metrics_path.is_file():
+        return 'no metrics.json'
+    try:
+        status = json.loads(metrics_path.read_text()).get('status')
+    except (OSError, json.JSONDecodeError):
+        return 'unreadable metrics.json'
+    return status or 'metrics.json has no status'
+
+
 def find_run_dir(results_root: Path, override: Path | None) -> Path:
     if override is not None:
         assert override.is_dir(), f'Run directory not found: {override}'
+        assert pick_checkpoint(override) is not None, (
+            f'No checkpoint found under {override / "checkpoints"}'
+        )
         return override
-    completed = []
-    for run_dir in sorted(results_root.glob('sparse_activation_*')):
-        if 'smoke' in run_dir.name:
-            continue
-        checkpoint = run_dir / 'checkpoints' / 'best_validation_weights_kappa.pt'
-        metrics_path = run_dir / 'metrics.json'
-        if not checkpoint.is_file() or not metrics_path.is_file():
-            continue
-        try:
-            status = json.loads(metrics_path.read_text()).get('status')
-        except (OSError, json.JSONDecodeError):
-            continue
-        if status == 'completed':
-            completed.append(run_dir)
-    assert completed, (
-        f'No completed non-smoke Sparse Activation run with a best-QWK checkpoint '
-        f'found under {results_root}. Pass --run-dir to point at one explicitly.'
+
+    candidates = sorted(results_root.glob('sparse_activation_*'))
+    assert candidates, (
+        f'No sparse_activation_* run directories exist under {results_root} at all. '
+        'Either the training session was reset (run artifacts live only in '
+        '/kaggle/working while the notebook session is alive) or the launcher '
+        'wrote them elsewhere; pass --run-dir to point at the folder that holds '
+        'checkpoints/best_validation_weights_kappa.pt.'
     )
-    return max(completed, key=lambda p: p.stat().st_mtime)
+
+    # Rank: completed non-smoke > non-smoke with checkpoint > smoke with checkpoint.
+    tiers = ([], [], [])
+    for run_dir in candidates:
+        checkpoint = pick_checkpoint(run_dir)
+        status = run_status(run_dir)
+        is_smoke = 'smoke' in run_dir.name
+        print(f'  found {run_dir.name}: status={status}, '
+              f'checkpoint={checkpoint.name if checkpoint else "NONE"}')
+        if checkpoint is None:
+            continue
+        if not is_smoke and status == 'completed':
+            tiers[0].append(run_dir)
+        elif not is_smoke:
+            tiers[1].append(run_dir)
+        else:
+            tiers[2].append(run_dir)
+
+    for tier in tiers:
+        if tier:
+            chosen = max(tier, key=lambda p: p.stat().st_mtime)
+            if tier is not tiers[0]:
+                print(f'WARNING: no completed non-smoke run found; using {chosen.name} '
+                      f'(status: {run_status(chosen)}).')
+            return chosen
+
+    raise SystemExit(
+        f'Run directories exist under {results_root} but none contains a usable '
+        'checkpoint (best_validation_weights_kappa.pt, best_validation_weights_*.pt, '
+        'or final_weights.pt inside checkpoints/). Pass --run-dir explicitly, or '
+        're-list the folder contents to see what the run produced.'
+    )
 
 
 def find_aptos_root(project_root: Path, override: Path | None) -> Path | None:
