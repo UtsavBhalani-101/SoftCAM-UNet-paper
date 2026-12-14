@@ -343,6 +343,7 @@ def set_seed(seed: int):
 
 def save_checkpoint(path, model, optimizer, scheduler, epoch, best_metric, best_epoch, cfg):
     model_to_save = model.module if isinstance(model, nn.DataParallel) else model
+    extra = cfg if isinstance(cfg, dict) else {}
     state = {
         "epoch": epoch,
         "model": model_to_save.state_dict(),
@@ -351,6 +352,10 @@ def save_checkpoint(path, model, optimizer, scheduler, epoch, best_metric, best_
         "best_metric": best_metric,
         "best_epoch": best_epoch,
         "config": cfg,
+        # Top-level copies so a resume restores the best-loss trackers; the
+        # resume path reads state["best_loss"], not state["config"]["best_loss"].
+        "best_loss": float(extra.get("best_loss", float("inf"))),
+        "best_loss_epoch": int(extra.get("best_loss_epoch", -1)),
     }
     tmp = str(path) + ".tmp"
     torch.save(state, tmp)
@@ -547,10 +552,25 @@ def train(args, run_dir: Path, log_path: Path):
     except Exception as exc:
         print(f"APTOS heatmap generation failed (non-fatal): {exc}", flush=True)
 
-    with (run_dir / "epoch_history.csv").open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(epoch_rows[0]))
-        writer.writeheader()
-        writer.writerows(epoch_rows)
+    # Merge with any prior history (resume) instead of truncating it; skip
+    # entirely when no epoch ran in this session (resume at the last epoch).
+    history_path = run_dir / "epoch_history.csv"
+    prior_rows: list[dict] = []
+    if history_path.is_file():
+        with history_path.open(newline="", encoding="utf-8") as handle:
+            prior_rows = [dict(row) for row in csv.DictReader(handle)]
+    merged: dict[int, dict] = {}
+    for row in prior_rows + epoch_rows:
+        try:
+            merged[int(row["epoch"])] = row
+        except (KeyError, TypeError, ValueError):
+            continue
+    if merged:
+        ordered = [merged[key] for key in sorted(merged)]
+        with history_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(ordered[0]))
+            writer.writeheader()
+            writer.writerows(ordered)
     return best_qwk, best_qwk_epoch, best_loss, best_loss_epoch
 
 
