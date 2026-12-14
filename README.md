@@ -154,6 +154,16 @@ as the other APTOS baselines (`config.json`, `metrics.json`, `logs/train.md`,
 BagNet33 ImageNet checkpoint endpoint is unavailable, so this config currently
 trains from random initialization; record that when comparing results.
 
+The sparse trainer prints one compact report per epoch, without batch progress
+updates. It records QWK, unweighted kappa, accuracy, macro/per-grade AUROC,
+classification Dice/F1, precision, recall/sensitivity, specificity, support,
+predicted grade counts, and the validation confusion matrix. Detailed epoch
+metrics are saved in `checkpoints/epoch_metrics.jsonl` and
+`checkpoints/summarize.csv`; per-epoch validation confusion matrices are in
+`figures/`. `metrics.json` includes the full report for the best-QWK validation
+checkpoint. Classification Dice compares predicted grade labels with grade
+labels; it is not lesion-mask Dice.
+
 The APTOS trainers otherwise expose classification metrics; top-k localization
 and faithfulness still need evaluation code and annotations. BHSD subtype Dice
 has a separate evaluator; the available BHSD masks still need preprocessing

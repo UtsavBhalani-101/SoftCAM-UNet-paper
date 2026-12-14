@@ -195,6 +195,11 @@ def main() -> int:
         "paper_reported": {},
         "notes": "Metrics are APTOS validation results. This run uses random initialization because the original BagNet33 checkpoint endpoint is unavailable.",
     }
+    detailed_validation_path = run_dir / "aptos_validation_metrics.json"
+    if detailed_validation_path.is_file():
+        metrics["validation"]["best_qwk_checkpoint_metrics"] = json.loads(
+            detailed_validation_path.read_text(encoding="utf-8")
+        )
     (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     summary = [
         "# Sparse Activation APTOS baseline", "",

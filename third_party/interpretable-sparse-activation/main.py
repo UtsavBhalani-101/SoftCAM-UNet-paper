@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import random
+import json
 import inspect
 from datetime import datetime
 
@@ -184,6 +185,10 @@ def main():
         if not cfg.data.binary and model_list[i] == 'kappa':
             final_validation = result
             if is_main and result:
+                metrics_path = os.path.join(os.path.dirname(save_path), 'aptos_validation_metrics.json')
+                with open(metrics_path, 'w', encoding='utf-8') as handle:
+                    json.dump(result, handle, indent=2, allow_nan=False)
+                    handle.write('\n')
                 auc = result['macro_auc']
                 auc_text = 'null' if auc is None else '{:.6f}'.format(auc)
                 print('FINAL: QWK={:.6f}, Acc={:.6f}, AUC={}'.format(
