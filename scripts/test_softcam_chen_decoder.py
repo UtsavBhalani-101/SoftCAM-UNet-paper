@@ -31,12 +31,18 @@ for model in (fusion,refined):
     state=model.state_dict()
     shared={k:v for k,v in baseline.state_dict().items() if k in state and state[k].shape==v.shape}
     model.load_state_dict(shared,strict=False)
+for pooling in ("avg","lse"):
+    refined.pooling=pooling
+    values=torch.randn(2,5,8,8)*10
+    evidence,offset=refined.spatial_decomposition(values)
+    torch.testing.assert_close(evidence.sum((-2,-1))+offset,refined.pool_map(values))
+refined.pooling="lse"
 x=torch.randn(2,3,64,64)
 with torch.no_grad():
     b=baseline(x)
     f=fusion(x)
     r=refined(x)
-    torch.testing.assert_close(b["logits"],b["maps"]["decoder3"].mean((-2,-1)))
+    torch.testing.assert_close(b["logits"],baseline.pool_map(b["maps"]["decoder3"]))
     for name in baseline.active_names:
         torch.testing.assert_close(b["maps"][name],f["maps"][name])
     assert not torch.allclose(b["logits"],f["logits"],atol=1e-6)

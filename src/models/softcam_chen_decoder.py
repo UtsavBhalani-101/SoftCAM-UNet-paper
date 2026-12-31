@@ -1,6 +1,7 @@
 """SoftCAM with a feature-refining Chen decoder and additive multi-scale evidence."""
 from pathlib import Path
 import sys
+import math
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -14,17 +15,23 @@ from models.model_segrdnet import SegRDNet
 class SoftCAMChenDecoder(nn.Module):
     active_names = ("decoder0", "decoder1", "decoder2", "decoder3")
 
-    def __init__(self, classes=5, pretrained=False, variant="refined"):
+    def __init__(self, classes=5, pretrained=False, variant="refined", pooling="lse", lse_r=3.0):
         super().__init__()
         if variant not in ("refined", "fusion_only", "baseline"):
             raise ValueError(variant)
         self.variant = variant
-        self.decoder = SegRDNet(num_classes=classes, pooling="avg",
+        if pooling not in ("avg", "lse") or not math.isfinite(lse_r) or lse_r <= 0:
+            raise ValueError("Pooling must be avg/lse with finite positive lse_r")
+        self.pooling, self.lse_r = pooling, lse_r
+        self.decoder = SegRDNet(num_classes=classes, pooling=pooling,
             pretrained=pretrained, use_softcam_decoder0=variant=="refined",
             softcam_decoder0_mode="c")
         # The encoder classifier and separate auxiliary head are unused by the decoder.
         self.decoder.model.head = nn.Identity()
         self.decoder.head = nn.Identity()
+        # Pool maps explicitly here; legacy per-scale pooling biases are unused.
+        for index in range(4):
+            setattr(self.decoder, f"lse{index}", nn.Identity())
         if variant=="refined":
             self.decoder.fc0 = nn.Identity()
         if variant!="baseline":
@@ -34,7 +41,7 @@ class SoftCAMChenDecoder(nn.Module):
     def forward(self, x):
         values = self.decoder(x, return_evidence=True)
         maps = dict(zip(self.active_names, values))
-        scores = torch.stack([m.mean((-2,-1)) for m in values],dim=1)
+        scores = torch.stack([self.pool_map(m) for m in values],dim=1)
         if self.variant=="baseline":
             weights = scores.new_zeros(4,scores.shape[-1])
             weights[-1] = 1
@@ -43,6 +50,26 @@ class SoftCAMChenDecoder(nn.Module):
         parts = scores*weights[None]
         return {"maps":maps,"logits":parts.sum(1)+self.bias,
                 "weights":weights,"contributions":parts,"scale_logits":scores}
+
+    def pool_map(self, values):
+        flat = values.float().flatten(-2)
+        if self.pooling == "avg":
+            return flat.mean(-1)
+        return (torch.logsumexp(self.lse_r*flat,dim=-1)-math.log(flat.shape[-1]))/self.lse_r
+
+    def spatial_decomposition(self, values):
+        """Weighted evidence plus explicit entropy correction equals pooled score.
+
+        This is an algebraic allocation, not a pixel perturbation attribution.
+        """
+        flat = values.float().flatten(-2)
+        if self.pooling == "avg":
+            return values.float()/flat.shape[-1], flat.new_zeros(flat.shape[:-1])
+        log_q = (self.lse_r*flat).log_softmax(-1)
+        q = log_q.exp()
+        evidence = (q*flat).reshape_as(values)
+        correction = -(q*(log_q+math.log(flat.shape[-1]))).sum(-1)/self.lse_r
+        return evidence, correction
 
     @staticmethod
     def sparsity(output):

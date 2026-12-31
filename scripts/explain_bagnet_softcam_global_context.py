@@ -19,7 +19,8 @@ def explain(checkpoint, image_path, output):
     config = state["config"]
     if config.get("architecture")=="softcam_chen":
         from src.models.softcam_chen_decoder import SoftCAMChenDecoder
-        model = SoftCAMChenDecoder(pretrained=False, variant=config["decoder_variant"]).eval()
+        model = SoftCAMChenDecoder(pretrained=False, variant=config["decoder_variant"], pooling=config.get("pooling","avg"),
+                                  lse_r=config.get("lse_r",3.)).eval()
     else:
         model = BagNetSoftCAMGlobalContext(mode=config["mode"]).eval()
     model.load_state_dict(state["model"])
@@ -33,13 +34,22 @@ def explain(checkpoint, image_path, output):
         result = model(x)
     grade = int(result["logits"].argmax(1))
     arrays = {}
+    offsets = {}
     for i,name in enumerate(model.active_names):
         raw = result["maps"][name][0,grade]
-        arrays[name] = (raw*result["weights"][i,grade]/raw.numel()).numpy()
-    reconstructed = sum(float(a.sum()) for a in arrays.values())+model.bias[grade].detach().item()
+        if hasattr(model,"spatial_decomposition"):
+            evidence, correction = model.spatial_decomposition(raw)
+            arrays[name] = (evidence*result["weights"][i,grade]).numpy()
+            offsets[name] = float(correction*result["weights"][i,grade])
+        else:
+            arrays[name] = (raw*result["weights"][i,grade]/raw.numel()).numpy()
+            offsets[name] = 0.
+    reconstructed = sum(float(a.sum()) for a in arrays.values())+sum(offsets.values())+model.bias[grade].detach().item()
     np.testing.assert_allclose(reconstructed,result["logits"][0,grade].item(),rtol=1e-4,atol=1e-5)
     output.parent.mkdir(parents=True,exist_ok=True)
-    np.savez_compressed(output.with_suffix(".npz"),**arrays,grade=grade,
+    np.savez_compressed(output.with_suffix(".npz"),**arrays,grade=grade, pooling_offset=sum(offsets.values()),
+                        scale_offsets=np.array(list(offsets.values())),
+                        pooling=config.get("pooling","avg"),
                         logit=result["logits"][0,grade].item(),bias=model.bias[grade].item())
     fig,axes=plt.subplots(1,len(arrays)+1,figsize=(4*(len(arrays)+1),4))
     axes[0].imshow(background)
@@ -49,7 +59,7 @@ def explain(checkpoint, image_path, output):
         ax.imshow(background)
         ax.imshow(values/scale,cmap="RdBu_r",vmin=-1,vmax=1,alpha=.6,
                   extent=(-.5,size-.5,size-.5,-.5),interpolation="nearest")
-        ax.set_title(f"{name} contribution {values.sum():.3f}")
+        ax.set_title(f"{name} evidence {values.sum():.3f}, offset {offsets[name]:.3f}")
     for ax in axes: ax.axis("off")
     fig.suptitle(f"Grade {grade} | Red supports, blue opposes | Independent display scales")
     fig.tight_layout()

@@ -89,7 +89,7 @@ def build_model(args, for_inference=False):
     if getattr(args, "architecture", "bagnet_global") == "softcam_chen":
         from src.models.softcam_chen_decoder import SoftCAMChenDecoder
         return SoftCAMChenDecoder(pretrained=args.pretrained and not for_inference,
-                                  variant=args.decoder_variant)
+                                  variant=args.decoder_variant, pooling=args.pooling, lse_r=args.lse_r)
     return BagNetSoftCAMGlobalContext(mode=args.mode)
 
 
@@ -115,9 +115,11 @@ def main(architecture="bagnet_global"):
     p.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--lambda-l2", type=float, default=0.)
     p.add_argument("--consistency", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--pooling", choices=["avg","lse"], default="avg")
+    p.add_argument("--lse-r", type=float, default=3.)
     p.set_defaults(architecture=architecture)
     if architecture=="softcam_chen":
-        p.set_defaults(lambda_l1=1e-4, lambda_l2=1e-4)
+        p.set_defaults(lambda_l1=1e-4, lambda_l2=1e-4, pooling="lse")
     args = p.parse_args()
     if not (args.data_dir / "train.csv").is_file() or not (args.data_dir / "train_images").is_dir():
         p.error(
@@ -179,8 +181,8 @@ def run(args, rank, world, device):
     start, best = 0, -float("inf")
     if args.resume:
         state = torch.load(args.resume,map_location=device,weights_only=False)
-        for key in ("mode","size","batch_size","micro_batch","seed","epochs","lambda_l1","lr","architecture","decoder_variant","lambda_l2","consistency"):
-            if state["config"][key] != getattr(args,key): raise ValueError(f"Resume mismatch: {key}")
+        for key in ("mode","size","batch_size","micro_batch","seed","epochs","lambda_l1","lr","architecture","decoder_variant","lambda_l2","consistency","pooling","lse_r"):
+            if state["config"].get(key, {"pooling":"avg","lse_r":3.}.get(key)) != getattr(args,key): raise ValueError(f"Resume mismatch: {key}")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
