@@ -287,7 +287,9 @@ def train(cfg, model, train_dataset, val_dataset, estimator, logger=None, wandb_
                         activation_sample_count += batch_count
                         # Accumulate the activation penalty in fp32 under AMP;
                         # summing a large fp16 map can overflow before scaling.
-                        sparsity_constraint = torch.norm(linear_fts[0].float(), 1) # l1_norm
+                        # Sum evidence magnitudes per image, then average the batch.
+                        # Indexing [0] here regularized only the first image.
+                        sparsity_constraint = linear_fts.float().abs().flatten(1).sum(dim=1).mean()
 
                         # batch loss
                         if cfg.train.batch_reg_record:

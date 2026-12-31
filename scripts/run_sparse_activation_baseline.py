@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run the sparse-activation APTOS baseline and archive project-format artifacts.
 
-The target global batch is 32. On 2xT4, each rank processes eight images and
-accumulates gradients over two microbatches. Run from the project root with
+The target global batch is 32. On 2xT4, each rank processes four images and
+accumulates gradients over four microbatches. Run from the project root with
 MICCAI_DATA_ROOT set.
 """
 
