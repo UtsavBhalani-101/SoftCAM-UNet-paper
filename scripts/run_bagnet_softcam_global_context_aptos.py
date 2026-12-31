@@ -119,6 +119,12 @@ def main(architecture="bagnet_global"):
     if architecture=="softcam_chen":
         p.set_defaults(lambda_l1=1e-4, lambda_l2=1e-4)
     args = p.parse_args()
+    if not (args.data_dir / "train.csv").is_file() or not (args.data_dir / "train_images").is_dir():
+        p.error(
+            f"APTOS root must contain train.csv and train_images/: {args.data_dir}. "
+            "Check the mounted dataset path. Kaggle competition inputs may be under "
+            "/kaggle/input/competitions/aptos2019-blindness-detection."
+        )
     if architecture=="softcam_chen" and (args.mode!="fusion" or args.local_checkpoint):
         p.error("Chen decoder uses --decoder-variant and does not accept a BagNet checkpoint")
     if architecture=="softcam_chen" and args.decoder_variant=="baseline":
