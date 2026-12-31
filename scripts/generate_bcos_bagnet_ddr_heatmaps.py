@@ -1,6 +1,8 @@
 """Generate interpretability heatmaps for a trained B-cos BagNet-33 run.
 
-Protocol (fixed once, applies to every model in the comparison):
+By default save signed patch and native B-cos pixel maps for the predicted
+grade, plus positive-only localization scores. --method patch skips attribution.
+Raw .npz maps each sum to the target logit minus the bias.
 
 Step 1 - heatmap from the model alone (no DDR labels involved):
   1. Preprocess the image exactly like APTOS training: resize to the run's
@@ -79,6 +81,8 @@ OCCLUSION_FILL = 0.5
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--method", choices=["both", "patch"], default="both",
+                        help="Compare signed patch and pixel evidence, or run legacy patch scoring.")
     parser.add_argument("--run-dir", type=Path, default=None,
                         help="Run directory from run_bcos_bagnet_aptos.py "
                              "(contains best_model.pth + config.yaml). "
@@ -429,12 +433,13 @@ def load_union_mask(mask_paths, original_size):
     return union
 
 
-def deletion_curve(model, x, evidence_grid, steps, original_prob):
+def deletion_curve(model, x, evidence_grid, steps, original_prob, grade):
     """Occlude patches in descending evidence order with gray (0.5 in both the
     RGB and inverted channels); record predicted-class confidence."""
     gh, gw = evidence_grid.shape
     _, _, height, width = x.shape
-    patch_h, patch_w = height // gh, width // gw
+    y = np.linspace(0, height, gh + 1, dtype=int)
+    x_edges = np.linspace(0, width, gw + 1, dtype=int)
     order = np.argsort(evidence_grid.reshape(-1))[::-1]
     total = gh * gw
     probs = [original_prob]
@@ -443,10 +448,10 @@ def deletion_curve(model, x, evidence_grid, steps, original_prob):
         x_occluded = x.clone()
         for flat in order[:count]:
             r, c = divmod(int(flat), gw)
-            x_occluded[:, :, r * patch_h:(r + 1) * patch_h, c * patch_w:(c + 1) * patch_w] = OCCLUSION_FILL
+            x_occluded[:, :, y[r]:y[r+1], x_edges[c]:x_edges[c+1]] = OCCLUSION_FILL
         with torch.inference_mode():
             logits = model(x_occluded)
-            prob = torch.softmax(logits, dim=1)[0, int(logits.argmax(dim=1))].item()
+            prob = torch.softmax(logits, dim=1)[0, grade].item()
         probs.append(prob)
     # Area above the confidence curve, normalized to [0, 1]: higher = evidence
     # regions genuinely drive the prediction.
@@ -460,7 +465,11 @@ def deletion_curve(model, x, evidence_grid, steps, original_prob):
 # ---------------------------------------------------------------------------
 
 def main():
+    from _bcos_maps import contributions, save_comparison
+
     args = parse_args()
+    if args.method == "both" and args.channel_rule != "predicted":
+        raise SystemExit("Use --channel-rule predicted for paired maps, or --method patch for other rules.")
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
     run_dir = find_run_dir(args.run_dir)
@@ -516,7 +525,7 @@ def main():
     class_maps_capture = {}
 
     def capture_class_maps(_module, _inputs, output):
-        class_maps_capture["maps"] = output
+        class_maps_capture["maps"] = output.detach()
 
     hook = model.fc.register_forward_hook(capture_class_maps)
 
@@ -562,6 +571,7 @@ def main():
         # --- Pass 2: score every annotated image ------------------------------
         rows = []
         deletion_curves = {}
+        native_curves = {}
         for index, image_id in enumerate(ordered, start=1):
             image_path = find_image_for(image_id, layout["image_dirs"])
             if image_path is None:
@@ -583,19 +593,12 @@ def main():
             evidence_grid, _ = channel_evidence(
                 class_maps, logits_np, args.channel_rule, true_label=None
             )
-            # Heatmap at model input resolution for the saved images...
-            evidence_input = upsample_normalize(
-                evidence_grid, (img_size, img_size)
-            )
-            # ...and rescaled to the original size for scoring against masks.
-            evidence_full = np.asarray(
-                Image.fromarray(np.uint8(evidence_input * 255)).resize(
-                    (original_size[1], original_size[0]), Image.Resampling.BILINEAR
-                )
-            ).astype(np.float32) / 255.0
-            evidence_full = postprocess_evidence(
-                evidence_full, np.asarray(image), args.smooth_sigma
-            )
+            def for_scoring(grid):
+                up = upsample_normalize(grid, (img_size, img_size))
+                full = Image.fromarray(up).resize(image.size, Image.Resampling.BILINEAR)
+                return postprocess_evidence(np.array(full), np.asarray(image), args.smooth_sigma)
+
+            evidence_full = for_scoring(evidence_grid)
             prediction_mask = evidence_full >= EVIDENCE_THRESHOLD
             precision, sensitivity, dice = pixel_metrics(prediction_mask, target)
             topk, k = topk_patch_precision(evidence_grid, target)
@@ -613,6 +616,33 @@ def main():
                 "overlay": "", "strip": "", "panel": "",
             }
 
+            if args.method == "both":
+                patches, pixels, logit = contributions(model, x, prediction)
+                positive = np.maximum(pixels, 0)
+                native_full = for_scoring(positive)
+                scores = pixel_metrics(native_full >= EVIDENCE_THRESHOLD, target)
+                for key, value in zip(("precision", "sensitivity", "dice"), scores):
+                    row["native_" + key] = "" if value is None else f"{value:.4f}"
+                # Use the same number of occlusion cells for both explanations.
+                native_grid = F.adaptive_avg_pool2d(
+                    torch.from_numpy(positive)[None, None], evidence_grid.shape
+                )[0, 0].numpy()
+                native_topk, _ = topk_patch_precision(native_grid, target)
+                row["native_topk_patch_precision"] = "" if native_topk is None else f"{native_topk:.4f}"
+                if want_figure:
+                    path = ddr_dir / f"{image_id}_comparison.png"
+                    save_comparison(path, image, prediction, patches, pixels, logit, model.logit_bias)
+                    row["comparison"] = str(path)
+                    row["raw_maps"] = str(path.with_suffix(".npz"))
+                    save_overlay(native_full, np.asarray(image), ddr_dir / f"{image_id}_native.png")
+                    if args.deletion_steps > 0:
+                        curve, auc = deletion_curve(
+                            model, x, native_grid, args.deletion_steps, original_prob, prediction
+                        )
+                        native_curves[image_id] = curve
+                        row["native_deletion_auc"] = f"{auc:.4f}"
+                        row["native_deletion_curve"] = "|".join(f"{p:.4f}" for p in curve)
+
             if want_figure:
                 save_overlay(evidence_full, np.asarray(image),
                              ddr_dir / f"{image_id}_overlay.png")
@@ -628,7 +658,7 @@ def main():
 
                 if args.deletion_steps > 0:
                     curve, auc = deletion_curve(
-                        model, x, evidence_grid, args.deletion_steps, original_prob
+                        model, x, evidence_grid, args.deletion_steps, original_prob, prediction
                     )
                     row["deletion_auc"] = f"{auc:.4f}"
                     row["deletion_curve"] = "|".join(f"{p:.4f}" for p in curve)
@@ -654,6 +684,10 @@ def main():
         "device": str(device),
         "img_size": img_size,
         "channel_rule": args.channel_rule,
+        "method": args.method,
+        "native_method": ("Signed six-channel input times B-cos dynamic weights. "
+                          "Positive part for localization.") if args.method == "both" else None,
+        "deletion_auc_definition": "1 - AUC of original predicted grade probability, figure subset only",
         "channel_rule_note": "Use the identical rule for SoftCAM, Sparse Activation, and B-cos heatmaps.",
         "evidence_method": (
             "Single grade channel from the B-cos 1x1 classifier conv (model.fc, positive "
@@ -687,7 +721,10 @@ def main():
     def metric_values(metric):
         return [float(r[metric]) for r in rows if r.get(metric)]
 
-    for metric in ("precision", "sensitivity", "topk_patch_precision", "dice", "deletion_auc"):
+    metrics = ["precision", "sensitivity", "topk_patch_precision", "dice", "deletion_auc"]
+    if args.method == "both":
+        metrics += ["native_" + name for name in metrics]
+    for metric in metrics:
         values = metric_values(metric)
         if values:
             summary[f"ddr_mean_{metric}"] = float(np.mean(values))
@@ -699,7 +736,7 @@ def main():
             "images": len(group),
             **{
                 f"mean_{metric}": float(np.mean([float(r[metric]) for r in group if r.get(metric)]))
-                for metric in ("precision", "sensitivity", "topk_patch_precision", "dice")
+                for metric in metrics
                 if any(r.get(metric) for r in group)
             },
         }
@@ -719,7 +756,10 @@ def main():
         xs = np.linspace(0.0, 1.0, matrix.shape[1])
         fig, ax = plt.subplots(figsize=(5, 4))
         ax.plot(xs, matrix.mean(axis=0), marker="o",
-                label=f"mean over {len(curves_all := list(deletion_curves))} images")
+                label=f"BagNet patches (n={len(deletion_curves)})")
+        if native_curves:
+            ax.plot(xs, np.mean(list(native_curves.values()), axis=0), marker="s",
+                    label="B-cos pixels pooled to patch grid")
         ax.fill_between(xs, np.percentile(matrix, 25, axis=0),
                         np.percentile(matrix, 75, axis=0), alpha=0.25)
         ax.set_xlabel("fraction of top evidence patches occluded")

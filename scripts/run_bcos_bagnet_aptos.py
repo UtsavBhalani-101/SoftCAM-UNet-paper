@@ -28,9 +28,14 @@ maps; positive grades are weighted by predicted class probabilities,
 per-image max-normalized, thresholded, and compared to the union lesion
 mask with image-level Dice.
 
+Training automatically launches one DDP process per visible GPU. Explicit
+torchrun is supported too. The training batch is global. Validation, W&B,
+checkpoints and paired figures run on rank zero. Use the standalone DDR
+heatmap script for matched predicted-grade scores across both methods.
+
 Examples:
   Training (Kaggle/T4):
-    python scripts/run_bcos_bagnet_aptos.py --aptos-root <aptos> --output <run_dir>
+    python scripts/run_bcos_bagnet_aptos.py --aptos-root <aptos> --output <run_dir> --train-only
   DDR evaluation only (after training):
     python scripts/run_bcos_bagnet_aptos.py --checkpoint <run_dir>/best_model.pth \
         --ddr-root <ddr> --output <run_dir>
@@ -57,7 +62,11 @@ import yaml
 from PIL import Image
 from sklearn.metrics import cohen_kappa_score, confusion_matrix, roc_auc_score
 
+import subprocess
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data.distributed import DistributedSampler
 import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader, Dataset, Subset
@@ -68,6 +77,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT))
 
 from _run_artifacts import apply_yaml_defaults, prepare_run, write_metrics  # noqa: E402
+from _bcos_maps import contributions, save_comparison
 from src.models import bcos_bagnet33  # noqa: E402
 
 # Suppress torchvision's per-call antialias UserWarning and similar noise.
@@ -243,7 +253,7 @@ def compute_all_metrics(probs: np.ndarray, preds: np.ndarray, targets: np.ndarra
 @torch.no_grad()
 def evaluate(model, loader, criterion, device):
     model.eval()
-    base = model.module if isinstance(model, nn.DataParallel) else model
+    base = model.module if isinstance(model, DDP) else model
     # Activation-map stats: the pre-pooling fc output is the B-cos per-grade
     # evidence map; mean|A| and fraction positive mirror the SoftCAM trainer.
     map_stats = {"abs_sum": 0.0, "n": 0, "pos": 0}
@@ -284,7 +294,7 @@ def evaluate(model, loader, criterion, device):
 def print_epoch_summary(epoch, num_epochs, secs, lr, train_loss, val_loss,
                         train_metrics, val_metrics):
     print(f"ep {epoch}/{num_epochs} | lr {lr:.2e} | {secs:.0f}s", flush=True)
-    print(f"loss | train total {train_loss:.4f} (BCE) | val CE {val_loss:.4f}", flush=True)
+    print(f"loss | train total {train_loss:.4f} (BCE) | val BCE {val_loss:.4f}", flush=True)
     print(
         f"train: qwk {train_metrics['qwk']:.3f} acc {train_metrics['accuracy']:.3f} "
         f"dice {train_metrics['dice_macro']:.3f} auc {train_metrics['auc_macro']:.3f} | "
@@ -342,7 +352,7 @@ def set_seed(seed: int):
 
 
 def save_checkpoint(path, model, optimizer, scheduler, epoch, best_metric, best_epoch, cfg):
-    model_to_save = model.module if isinstance(model, nn.DataParallel) else model
+    model_to_save = model.module if isinstance(model, DDP) else model
     extra = cfg if isinstance(cfg, dict) else {}
     state = {
         "epoch": epoch,
@@ -362,9 +372,13 @@ def save_checkpoint(path, model, optimizer, scheduler, epoch, best_metric, best_
     os.replace(tmp, path)
 
 
-def train(args, run_dir: Path, log_path: Path):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    set_seed(args.seed)
+def train(args, run_dir: Path | None):
+    device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    if args.batch_size < 1 or args.batch_size % world:
+        raise ValueError("--batch-size is global and must be a positive multiple of WORLD_SIZE")
+    set_seed(args.seed + rank)
     num_classes = 5
 
     train_csv = os.path.join(args.aptos_root, "train.csv")
@@ -386,8 +400,9 @@ def train(args, run_dir: Path, log_path: Path):
     val_dataset = Subset(val_source, val_indices)
     print(f"Train samples: {len(train_dataset)}, Val samples: {len(val_dataset)}", flush=True)
 
+    sampler = DistributedSampler(train_dataset, seed=args.seed, drop_last=True) if world > 1 else None
     train_loader = DataLoader(
-        train_dataset, batch_size=args.batch_size, shuffle=True,
+        train_dataset, batch_size=args.batch_size // world, sampler=sampler, shuffle=sampler is None,
         num_workers=args.workers, pin_memory=True, drop_last=True,
         persistent_workers=args.workers > 0,
     )
@@ -409,9 +424,11 @@ def train(args, run_dir: Path, log_path: Path):
 
     model = bcos_bagnet33(num_classes=num_classes, in_chans=6)
     model.to(device)
-    if torch.cuda.device_count() > 1:
-        print(f"Using DataParallel on {torch.cuda.device_count()} GPUs", flush=True)
-        model = nn.DataParallel(model)
+    if not len(train_loader):
+        raise ValueError("Training set smaller than one global batch")
+    if world > 1:
+        model = DDP(model, device_ids=[device.index] if device.type == "cuda" else None)
+    base = model.module if world > 1 else model
 
     param_count = sum(p.numel() for p in model.parameters())
     print(f"Model: B-cos BagNet-33, parameters: {param_count:,}", flush=True)
@@ -425,7 +442,7 @@ def train(args, run_dir: Path, log_path: Path):
     start_epoch = 0
     if args.resume and Path(args.resume).is_file():
         state = torch.load(args.resume, map_location="cpu", weights_only=False)
-        (model.module if isinstance(model, nn.DataParallel) else model).load_state_dict(state["model"])
+        (model.module if isinstance(model, DDP) else model).load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         start_epoch = state["epoch"]
@@ -435,7 +452,7 @@ def train(args, run_dir: Path, log_path: Path):
         print(f"Resumed from {args.resume} at epoch {start_epoch}", flush=True)
 
     wandb_run = None
-    if getattr(args, "wandb", False):
+    if rank == 0 and getattr(args, "wandb", False):
         try:
             import wandb
             wandb_run = wandb.init(
@@ -447,11 +464,14 @@ def train(args, run_dir: Path, log_path: Path):
             print(f"wandb disabled ({exc}); logging to console only", flush=True)
             wandb_run = None
 
-    ckpt_path = run_dir / "checkpoint.pth"
-    best_path = run_dir / "best_model.pth"
+    if rank == 0:
+        ckpt_path = run_dir / "checkpoint.pth"
+        best_path = run_dir / "best_model.pth"
     epoch_rows = []
     global_step = start_epoch * len(train_loader)
     for epoch in range(start_epoch, args.epochs):
+        if sampler is not None:
+            sampler.set_epoch(epoch)
         model.train()
         t0 = datetime.now()
         running_loss, seen = 0.0, 0
@@ -468,15 +488,28 @@ def train(args, run_dir: Path, log_path: Path):
             running_loss += loss.item() * images.size(0)
             seen += images.size(0)
             if batch_idx % 20 == 0 or batch_idx == num_batches - 1:
-                print(f"ep {epoch} [{batch_idx}/{num_batches}] ce {loss.item():.3f}", flush=True)
+                batch_loss = loss.detach().clone()
+                if world > 1:
+                    dist.all_reduce(batch_loss)
+                    batch_loss /= world
+                if rank == 0:
+                    print(f"ep {epoch} [{batch_idx}/{num_batches}] BCE {batch_loss.item():.3f}", flush=True)
                 if wandb_run is not None:
-                    wandb_run.log({"batch/ce": loss.item(), "epoch": epoch}, step=global_step)
+                    wandb_run.log({"batch/bce": batch_loss.item(), "epoch": epoch}, step=global_step)
             global_step += 1
         scheduler.step()
-        train_loss = running_loss / max(1, seen)
+        # Rank zero scores the entire unsampled split once, without DDP collectives.
+        if world > 1:
+            totals = torch.tensor([running_loss, seen], device=device, dtype=torch.float64)
+            dist.all_reduce(totals)
+            running_loss, seen = totals.tolist()
+            if rank != 0:
+                dist.barrier()
+                continue
+        train_loss = running_loss / seen
 
-        val_metrics = evaluate(model, val_loader, criterion, device)
-        train_eval_metrics = evaluate(model, train_eval_loader, criterion, device)
+        val_metrics = evaluate(base, val_loader, criterion, device)
+        train_eval_metrics = evaluate(base, train_eval_loader, criterion, device)
         secs = (datetime.now() - t0).total_seconds()
         lr_now = optimizer.param_groups[0]["lr"]
         print_epoch_summary(epoch + 1, args.epochs, secs, lr_now,
@@ -522,10 +555,16 @@ def train(args, run_dir: Path, log_path: Path):
                 payload[f"val/recall_grade_{grade}"] = recall
                 payload[f"val/pred_count_grade_{grade}"] = val_metrics["pred_count_by_grade"][grade]
             cm_table = wandb.Table(columns=["gt\\pred"] + [str(i) for i in range(5)])
-            for row in val_metrics["confusion_matrix"]:
-                cm_table.add_data(str(row[0]), *row)
+            for grade, row in enumerate(val_metrics["confusion_matrix"]):
+                cm_table.add_data(str(grade), *row)
             payload["val/confusion_matrix"] = cm_table
-            wandb_run.log(payload, step=epoch + 1)
+            wandb_run.log(payload, step=global_step)
+            global_step += 1
+        if world > 1:
+            dist.barrier()
+
+    if rank != 0:
+        return None
 
     if wandb_run is not None:
         wandb_run.finish()
@@ -536,9 +575,9 @@ def train(args, run_dir: Path, log_path: Path):
     # Final evaluation with the best model, same output format as the
     # SoftCAM trainer so _run_artifacts.write_metrics can scrape it.
     state = torch.load(best_path, map_location="cpu", weights_only=False)
-    (model.module if isinstance(model, nn.DataParallel) else model).load_state_dict(state["model"])
+    (model.module if isinstance(model, DDP) else model).load_state_dict(state["model"])
     print("\n=== Final Evaluation (Best Model) ===", flush=True)
-    final_metrics = evaluate(model, val_loader, criterion, device)
+    final_metrics = evaluate(base, val_loader, criterion, device)
     print(
         f"FINAL: QWK={final_metrics['qwk']:.4f}, Acc={final_metrics['accuracy']:.4f}, "
         f"Dice={final_metrics['dice_macro']:.4f}, AUC={final_metrics['auc_macro']:.4f}",
@@ -598,9 +637,7 @@ def grade_evidence_maps(model, images: torch.Tensor) -> torch.Tensor:
     average is the logit (up to the constant logit bias).
     """
     with model.explanation_mode():
-        features = model.module.forward_features(images) if isinstance(model, nn.DataParallel) \
-            else model.forward_features(images)
-        maps = model.module.fc(features) if isinstance(model, nn.DataParallel) else model.fc(features)
+        maps = model.fc(model.forward_features(images))
     return maps
 
 
@@ -647,6 +684,9 @@ def generate_aptos_heatmaps(args, checkpoint_path: Path, run_dir: Path):
             rgb = transform(image).unsqueeze(0).to(device)
         tensor = torch.cat([rgb, 1.0 - rgb], dim=1)
         maps = grade_evidence_maps(model, tensor)[0]  # [5, h, w]
+        grade = int(maps.mean((-1, -2)).argmax())
+        save_comparison(figures_dir / f"aptos_{img_id}_comparison.png", image, grade,
+                        *contributions(model, tensor, grade), model.logit_bias)
         maps = F.interpolate(maps[None], size=(img_size, img_size), mode="bilinear",
                              align_corners=False)[0].float().cpu().numpy()
 
@@ -752,6 +792,9 @@ def evaluate_ddr(args, checkpoint_path: Path, run_dir: Path) -> dict[str, Any]:
         if overlays_saved < 4:
             save_ddr_overlay(run_dir, image, scores, prediction,
                              target.astype(float), image_id, original_size)
+            grade = int(logits[0].argmax())
+            save_comparison(run_dir / f"ddr_{image_id}_comparison.png", image, grade,
+                            *contributions(model, tensor, grade), model.logit_bias)
             overlays_saved += 1
         positive_pixels = int(target.sum())
         predicted_pixels = int(prediction.sum())
@@ -848,7 +891,7 @@ def parse_args():
     parser.add_argument("--resume", type=Path, default=None,
                         help="Checkpoint to resume training from")
     parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, default=32, help="Global batch across all ranks")
     parser.add_argument("--val-batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--warmup-epochs", type=int, default=5)
@@ -872,6 +915,24 @@ def parse_args():
 
 def main() -> int:
     args = parse_args()
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if args.checkpoint is None and "RANK" not in os.environ and torch.cuda.device_count() > 1:
+        return subprocess.call([sys.executable, "-m", "torch.distributed.run", "--standalone",
+                                f"--nproc-per-node={torch.cuda.device_count()}", *sys.argv])
+    if args.checkpoint is not None and int(os.environ.get("RANK", "0")):
+        return 0
+    if world > 1 and args.checkpoint is None:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+        dist.init_process_group("nccl" if torch.cuda.is_available() and dist.is_nccl_available() else "gloo")
+    try:
+        return run(args)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def run(args):
     root = ROOT
     output_root = (args.output or root / "results" / "bcos_bagnet_aptos").resolve()
 
@@ -881,16 +942,21 @@ def main() -> int:
     if not training and not args.ddr_root and not args.train_only:
         raise SystemExit("Pass --ddr-root for DDR evaluation (or --train-only).")
 
+    if dist.is_initialized() and dist.get_rank() != 0:
+        train(args, None)
+        return 0
+
     if args.output:
         run_dir = args.output.resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
     else:
         run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         run_dir = output_root / run_id
-    log_path = prepare_run(run_dir, {
+    prepare_run(run_dir, {
         "model": "B-cos BagNet-33", "comparison_task": "aptos_validation",
         "dataset": "APTOS 2019", "aptos_root": str(args.aptos_root),
         "epochs": args.epochs, "batch_size": args.batch_size,
+        "world_size": dist.get_world_size() if dist.is_initialized() else 1,
         "lr": args.lr, "warmup_epochs": args.warmup_epochs,
         "loss": "UniformOffLabelsBCEWithLogitsLoss (off label 1/N)",
         "optimizer": "Adam + AGC (clip_factor 0.01)",
@@ -900,7 +966,7 @@ def main() -> int:
     print(f"Run directory: {run_dir}", flush=True)
 
     if training:
-        best_qwk, best_qwk_epoch, best_loss, best_loss_epoch = train(args, run_dir, log_path)
+        best_qwk, best_qwk_epoch, best_loss, best_loss_epoch = train(args, run_dir)
         write_metrics(run_dir, "B-cos BagNet-33", 0,
                       f"Best validation QWK: {best_qwk} at epoch {best_qwk_epoch}")
         # Standalone eval convention (same as the sparse-activation runs):

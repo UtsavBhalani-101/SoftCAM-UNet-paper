@@ -221,7 +221,7 @@ class BcosBagNet(nn.Module):
     - Stem: 1x1 conv then 3x3 conv, both stride 1, padding 0 (BagNet stem).
       No pooling. No ReLU (B-cos removes it everywhere).
     - Stage strides [2, 2, 2, 1]: stage 4 keeps resolution, so the final map
-      stays large (37x37 at 512x512 input).
+      stays large (60x60 at 512x512 input).
     - Classifier: B-cos 1x1 conv applied per position, then global average
       pool, i.e. a vote over all 33x33 patches, plus the B-cos logit bias.
 
@@ -326,10 +326,12 @@ class BcosBagNet(nn.Module):
         for m in self.modules():
             if hasattr(m, "set_explanation_mode"):
                 m.set_explanation_mode(True)
-        yield
-        for m in self.modules():
-            if hasattr(m, "set_explanation_mode"):
-                m.set_explanation_mode(False)
+        try:
+            yield
+        finally:
+            for m in self.modules():
+                if hasattr(m, "set_explanation_mode"):
+                    m.set_explanation_mode(False)
 
 
 def bcos_bagnet33(num_classes: int = 5, in_chans: int = 6, **kwargs) -> BcosBagNet:
