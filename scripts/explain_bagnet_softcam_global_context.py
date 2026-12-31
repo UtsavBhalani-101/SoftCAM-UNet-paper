@@ -17,7 +17,11 @@ from src.models.bagnet_softcam_global_context import BagNetSoftCAMGlobalContext
 def explain(checkpoint, image_path, output):
     state = torch.load(checkpoint,map_location="cpu",weights_only=False)
     config = state["config"]
-    model = BagNetSoftCAMGlobalContext(mode=config["mode"]).eval()
+    if config.get("architecture")=="softcam_chen":
+        from src.models.softcam_chen_decoder import SoftCAMChenDecoder
+        model = SoftCAMChenDecoder(pretrained=False, variant=config["decoder_variant"]).eval()
+    else:
+        model = BagNetSoftCAMGlobalContext(mode=config["mode"]).eval()
     model.load_state_dict(state["model"])
     size = config["size"]
     with Image.open(image_path) as source:

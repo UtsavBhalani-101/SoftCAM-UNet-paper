@@ -308,12 +308,13 @@ class SegRDNet(nn.Module):
         softcam_decoder0_mode: str = 'a',  # 'a': head, 'b': side-branch refiner, 'c': replace stage
         softcam_lambda_l1: float = 0.0,
         softcam_lambda_l2: float = 0.0,
+        pretrained: bool = True,
     ):
         super().__init__()
 
         # Backbone must stay ImageNet-pretrained; the Nov 10 "85 QWK by epoch 5"
         # runs used the old hardcoded pretrained=True path.
-        self.model = create_model( 'rdnet_tiny', pretrained= True, in_chans=3, num_classes=num_classes, drop_rate=0.0, drop_path_rate= 0, drop_block_rate=0, global_pool=None,)
+        self.model = create_model( 'rdnet_tiny', pretrained=pretrained, in_chans=3, num_classes=num_classes, drop_rate=0.0, drop_path_rate=0, drop_block_rate=0, global_pool=None,)
         self.activation = {}
         self.name_dict = {'dense_stages.0':3, 'dense_stages.1':2, 'dense_stages.5':1, 'dense_stages.6':0}
         self.init_forward_hook()
@@ -396,7 +397,7 @@ class SegRDNet(nn.Module):
             self.activation[self.name_dict[name]] = output
         return hook
 
-    def forward(self, x, eval_mode= True):
+    def forward(self, x, eval_mode=True, return_evidence=False):
         x = self.model(x)
 
         outputs = [self.activation[i] for i in range(4)]
@@ -431,10 +432,13 @@ class SegRDNet(nn.Module):
         # For Option A, f_out_0 is the SoftCAM evidence map; otherwise it is
         # the original fc0 map. Both remain class-channel tensors for MSE.
         mse_loss = [ 
-            F.mse_loss(F.adaptive_avg_pool2d(f_out_1, (16,16)), f_out_0),
-            F.mse_loss(F.adaptive_avg_pool2d(f_out_2, (32,32)), f_out_1),
-            F.mse_loss(F.adaptive_avg_pool2d(f_out_3, (64,64)), f_out_2)
+            F.mse_loss(F.adaptive_avg_pool2d(f_out_1, f_out_0.shape[-2:]), f_out_0),
+            F.mse_loss(F.adaptive_avg_pool2d(f_out_2, f_out_1.shape[-2:]), f_out_1),
+            F.mse_loss(F.adaptive_avg_pool2d(f_out_3, f_out_2.shape[-2:]), f_out_2)
         ][::-1]
+
+        if return_evidence:
+            return (f_out_0, f_out_1, f_out_2, f_out_3)
         
         if not eval_mode:
             return l_out_3  , mse_loss , (l_out_3, l_out_2, l_out_1, l_out_0)

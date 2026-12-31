@@ -85,8 +85,17 @@ def evaluate(model, loader, device):
     return metrics
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+def build_model(args, for_inference=False):
+    if getattr(args, "architecture", "bagnet_global") == "softcam_chen":
+        from src.models.softcam_chen_decoder import SoftCAMChenDecoder
+        return SoftCAMChenDecoder(pretrained=args.pretrained and not for_inference,
+                                  variant=args.decoder_variant)
+    return BagNetSoftCAMGlobalContext(mode=args.mode)
+
+
+def main(architecture="bagnet_global"):
+    p = argparse.ArgumentParser(description=("Train SoftCAM + Chen decoder on APTOS"
+        if architecture=="softcam_chen" else __doc__))
     p.add_argument("--data-dir", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--mode", choices=["fusion","local","global"], default="fusion")
@@ -102,7 +111,19 @@ def main():
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--local-checkpoint", type=Path)
     p.add_argument("--resume", type=Path)
+    p.add_argument("--decoder-variant", choices=["refined","fusion_only","baseline"], default="refined")
+    p.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--lambda-l2", type=float, default=0.)
+    p.add_argument("--consistency", action=argparse.BooleanOptionalAction, default=False)
+    p.set_defaults(architecture=architecture)
+    if architecture=="softcam_chen":
+        p.set_defaults(lambda_l1=1e-4, lambda_l2=1e-4)
     args = p.parse_args()
+    if architecture=="softcam_chen" and (args.mode!="fusion" or args.local_checkpoint):
+        p.error("Chen decoder uses --decoder-variant and does not accept a BagNet checkpoint")
+    if architecture=="softcam_chen" and args.decoder_variant=="baseline":
+        args.lambda_l1 = args.lambda_l2 = 0.
+
     world = int(os.environ.get("WORLD_SIZE",1))
     rank = int(os.environ.get("RANK",0))
     local_rank = int(os.environ.get("LOCAL_RANK",0))
@@ -139,7 +160,7 @@ def run(args, rank, world, device):
                         shuffle=sampler is None, drop_last=True, num_workers=args.workers)
     if not len(loader): raise ValueError("No full training batch")
     validation = DataLoader(Subset(val_source,val_ids), batch_size=args.micro_batch, num_workers=args.workers)
-    model = BagNetSoftCAMGlobalContext(mode=args.mode)
+    model = build_model(args)
     if args.local_checkpoint:
         model.load_sparse_local(torch.load(args.local_checkpoint,map_location="cpu",weights_only=True))
     model.to(device)
@@ -152,7 +173,7 @@ def run(args, rank, world, device):
     start, best = 0, -float("inf")
     if args.resume:
         state = torch.load(args.resume,map_location=device,weights_only=False)
-        for key in ("mode","size","batch_size","micro_batch","seed","epochs","lambda_l1","lr"):
+        for key in ("mode","size","batch_size","micro_batch","seed","epochs","lambda_l1","lr","architecture","decoder_variant","lambda_l2","consistency"):
             if state["config"][key] != getattr(args,key): raise ValueError(f"Resume mismatch: {key}")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
@@ -178,7 +199,11 @@ def run(args, rank, world, device):
                 with torch.autocast(device_type=device.type, enabled=args.amp and device.type=="cuda"):
                     out = wrapped(x.to(device))
                     ce = nn.functional.cross_entropy(out["logits"],y.to(device))
-                    loss = ce + args.lambda_l1 * BagNetSoftCAMGlobalContext.sparsity(out)
+                    loss = ce + args.lambda_l1 * model.sparsity(out)
+                    if args.architecture=="softcam_chen":
+                        loss = loss + model.auxiliary(out,y.to(device)) + args.lambda_l2*model.elastic_l2(out)
+                        if args.consistency:
+                            loss = loss + model.consistency(out)
                 scaler.scale(loss/group_size).backward()
             if sync:
                 scaler.step(optimizer)
@@ -204,7 +229,7 @@ def run(args, rank, world, device):
             if improved: torch.save(state,args.output/"best_model.pt")
             dump(args.output/f"epoch_{epoch+1:02d}.json",
                  {"epoch":epoch+1,"train_loss":totals[0].item()/totals[1].item(),
-                  "validation":metrics,"fusion_weights":model.fusion_weights.softmax(0).detach().cpu().tolist()})
+                  "validation":metrics,"fusion_weights":out["weights"].detach().cpu().tolist()})
             print(f"epoch {epoch+1} val QWK {metrics['qwk']:.4f} recall {metrics['recall_by_grade']}",flush=True)
             print(np.array(metrics["confusion_matrix"]),flush=True)
         if world>1: dist.barrier()
