@@ -90,12 +90,18 @@ def build_model(args, for_inference=False):
         from src.models.softcam_chen_decoder import SoftCAMChenDecoder
         return SoftCAMChenDecoder(pretrained=args.pretrained and not for_inference,
                                   variant=args.decoder_variant, pooling=args.pooling, lse_r=args.lse_r)
+    if getattr(args,"architecture","bagnet_global")=="bagnet_kan":
+        from src.models.bagnet_softcam_kan import BagNetSoftCAMKAN
+        return BagNetSoftCAMKAN(head=args.evidence_head,bottleneck=args.kan_bottleneck,
+            hidden=args.kan_hidden,grid_size=args.kan_grid,chunk_size=args.spatial_chunk)
     return BagNetSoftCAMGlobalContext(mode=args.mode)
 
 
 def main(architecture="bagnet_global"):
-    p = argparse.ArgumentParser(description=("Train SoftCAM + Chen decoder on APTOS"
-        if architecture=="softcam_chen" else __doc__))
+    p = argparse.ArgumentParser(description={
+        "softcam_chen": "Train SoftCAM + Chen decoder on APTOS",
+        "bagnet_kan": "Train BagNet + SoftCAM spatial KAN or matched MLP on APTOS",
+    }.get(architecture,__doc__))
     p.add_argument("--data-dir", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--mode", choices=["fusion","local","global"], default="fusion")
@@ -117,6 +123,11 @@ def main(architecture="bagnet_global"):
     p.add_argument("--consistency", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--pooling", choices=["avg","lse"], default="avg")
     p.add_argument("--lse-r", type=float, default=3.)
+    p.add_argument("--evidence-head",choices=["kan","mlp"],default="kan")
+    p.add_argument("--kan-bottleneck",type=int,default=16)
+    p.add_argument("--kan-hidden",type=int,default=16)
+    p.add_argument("--kan-grid",type=int,default=5)
+    p.add_argument("--spatial-chunk",type=int,default=1024)
     p.set_defaults(architecture=architecture)
     if architecture=="softcam_chen":
         p.set_defaults(lambda_l1=1e-4, lambda_l2=1e-4, pooling="lse")
@@ -132,6 +143,8 @@ def main(architecture="bagnet_global"):
     if architecture=="softcam_chen" and args.decoder_variant=="baseline":
         args.lambda_l1 = args.lambda_l2 = 0.
 
+    if architecture=="bagnet_kan" and (args.pooling!="avg" or args.pretrained or args.mode!="fusion"):
+        p.error("Spatial KAN uses average pooling and random initialization; optional --local-checkpoint loads backbone only")
     world = int(os.environ.get("WORLD_SIZE",1))
     rank = int(os.environ.get("RANK",0))
     local_rank = int(os.environ.get("LOCAL_RANK",0))
@@ -183,6 +196,9 @@ def run(args, rank, world, device):
         state = torch.load(args.resume,map_location=device,weights_only=False)
         for key in ("mode","size","batch_size","micro_batch","seed","epochs","lambda_l1","lr","architecture","decoder_variant","lambda_l2","consistency","pooling","lse_r"):
             if state["config"].get(key, {"pooling":"avg","lse_r":3.}.get(key)) != getattr(args,key): raise ValueError(f"Resume mismatch: {key}")
+        if args.architecture=="bagnet_kan":
+            for key in ("evidence_head","kan_bottleneck","kan_hidden","kan_grid"):
+                if state["config"][key]!=getattr(args,key): raise ValueError(f"Resume mismatch: {key}")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])

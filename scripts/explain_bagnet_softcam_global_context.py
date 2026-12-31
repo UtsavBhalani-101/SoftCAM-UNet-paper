@@ -21,6 +21,11 @@ def explain(checkpoint, image_path, output):
         from src.models.softcam_chen_decoder import SoftCAMChenDecoder
         model = SoftCAMChenDecoder(pretrained=False, variant=config["decoder_variant"], pooling=config.get("pooling","avg"),
                                   lse_r=config.get("lse_r",3.)).eval()
+    elif config.get("architecture")=="bagnet_kan":
+        from src.models.bagnet_softcam_kan import BagNetSoftCAMKAN
+        model = BagNetSoftCAMKAN(head=config["evidence_head"],bottleneck=config["kan_bottleneck"],
+            hidden=config["kan_hidden"],grid_size=config["kan_grid"],
+            chunk_size=config["spatial_chunk"]).eval()
     else:
         model = BagNetSoftCAMGlobalContext(mode=config["mode"]).eval()
     model.load_state_dict(state["model"])
