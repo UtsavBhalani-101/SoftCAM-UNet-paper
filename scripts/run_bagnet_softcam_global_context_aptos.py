@@ -94,6 +94,10 @@ def build_model(args, for_inference=False):
         from src.models.bagnet_softcam_kan import BagNetSoftCAMKAN
         return BagNetSoftCAMKAN(head=args.evidence_head,bottleneck=args.kan_bottleneck,
             hidden=args.kan_hidden,grid_size=args.kan_grid,chunk_size=args.spatial_chunk)
+    if getattr(args,"architecture","bagnet_global")=="proto_bagnet":
+        from src.models.proto_bagnet_softcam import ProtoBagNetSoftCAM
+        return ProtoBagNetSoftCAM(channels=args.proto_channels,per_class=args.prototypes_per_class,
+                                 topk=args.proto_topk)
     return BagNetSoftCAMGlobalContext(mode=args.mode)
 
 
@@ -101,6 +105,7 @@ def main(architecture="bagnet_global"):
     p = argparse.ArgumentParser(description={
         "softcam_chen": "Train SoftCAM + Chen decoder on APTOS",
         "bagnet_kan": "Train BagNet + SoftCAM spatial KAN or matched MLP on APTOS",
+        "proto_bagnet": "Train Proto-BagNet with prediction-linked spatial grade evidence",
     }.get(architecture,__doc__))
     p.add_argument("--data-dir", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
@@ -128,7 +133,11 @@ def main(architecture="bagnet_global"):
     p.add_argument("--kan-hidden",type=int,default=16)
     p.add_argument("--kan-grid",type=int,default=5)
     p.add_argument("--spatial-chunk",type=int,default=1024)
+    p.add_argument("--proto-channels",type=int,default=16)
+    p.add_argument("--prototypes-per-class",type=int,default=2)
+    p.add_argument("--proto-topk",type=int,default=5)
     p.set_defaults(architecture=architecture)
+    if architecture=="proto_bagnet": p.set_defaults(lambda_l1=0.)
     if architecture=="softcam_chen":
         p.set_defaults(lambda_l1=1e-4, lambda_l2=1e-4, pooling="lse")
     args = p.parse_args()
@@ -145,6 +154,8 @@ def main(architecture="bagnet_global"):
 
     if architecture=="bagnet_kan" and (args.pooling!="avg" or args.pretrained or args.mode!="fusion"):
         p.error("Spatial KAN uses average pooling and random initialization; optional --local-checkpoint loads backbone only")
+    if architecture=="proto_bagnet" and (args.pooling!="avg" or args.pretrained or args.local_checkpoint or args.mode!="fusion" or args.lambda_l1!=0):
+        p.error("Prototype variant uses its own losses, average evidence pooling and random initialization")
     world = int(os.environ.get("WORLD_SIZE",1))
     rank = int(os.environ.get("RANK",0))
     local_rank = int(os.environ.get("LOCAL_RANK",0))
@@ -199,6 +210,9 @@ def run(args, rank, world, device):
         if args.architecture=="bagnet_kan":
             for key in ("evidence_head","kan_bottleneck","kan_hidden","kan_grid"):
                 if state["config"][key]!=getattr(args,key): raise ValueError(f"Resume mismatch: {key}")
+        if args.architecture=="proto_bagnet":
+            for key in ("proto_channels","prototypes_per_class","proto_topk"):
+                if state["config"][key]!=getattr(args,key): raise ValueError(f"Resume mismatch: {key}")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
@@ -224,6 +238,8 @@ def run(args, rank, world, device):
                     out = wrapped(x.to(device))
                     ce = nn.functional.cross_entropy(out["logits"],y.to(device))
                     loss = ce + args.lambda_l1 * model.sparsity(out)
+                    if args.architecture=="proto_bagnet":
+                        loss = loss + model.prototype_loss(out,y.to(device))
                     if args.architecture=="softcam_chen":
                         loss = loss + model.auxiliary(out,y.to(device)) + args.lambda_l2*model.elastic_l2(out)
                         if args.consistency:

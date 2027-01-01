@@ -26,6 +26,10 @@ def explain(checkpoint, image_path, output):
         model = BagNetSoftCAMKAN(head=config["evidence_head"],bottleneck=config["kan_bottleneck"],
             hidden=config["kan_hidden"],grid_size=config["kan_grid"],
             chunk_size=config["spatial_chunk"]).eval()
+    elif config.get("architecture")=="proto_bagnet":
+        from src.models.proto_bagnet_softcam import ProtoBagNetSoftCAM
+        model=ProtoBagNetSoftCAM(channels=config["proto_channels"],
+            per_class=config["prototypes_per_class"],topk=config["proto_topk"]).eval()
     else:
         model = BagNetSoftCAMGlobalContext(mode=config["mode"]).eval()
     model.load_state_dict(state["model"])
